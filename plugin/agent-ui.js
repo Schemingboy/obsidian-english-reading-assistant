@@ -66,7 +66,7 @@ module.exports = {
       if (anchor.closest('.internal-embed,code,pre')) continue;
       const href = anchor.getAttribute('data-href') || ''; if (/[#^]/.test(href)) continue;
       const word = href.replace(/\.md$/i, '').split('/').at(-1);
-      if (/^[a-zA-Z]+(?:['’-][a-zA-Z]+)*(?: [a-zA-Z]+(?:['’-][a-zA-Z]+)*){0,2}$/.test(word) && !words.has(word.toLowerCase())) words.set(word.toLowerCase(), `${word}（原文：${anchor.textContent}）`);
+      if (/^[\p{Script=Latin}\p{M}]+(?:['’-][\p{Script=Latin}\p{M}]+)*(?: [\p{Script=Latin}\p{M}]+(?:['’-][\p{Script=Latin}\p{M}]+)*){0,2}$/u.test(word) && !words.has(word.normalize('NFC').toLowerCase())) words.set(word.normalize('NFC').toLowerCase(), `${word}（原文：${anchor.textContent}）`);
     }
     return [...words.values()].join('\n');
   },

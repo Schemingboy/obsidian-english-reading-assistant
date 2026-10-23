@@ -51,6 +51,8 @@
 .era-view .era-primary { background: var(--interactive-accent); color: var(--text-on-accent); padding-inline: 13px; }
 .era-view .era-primary:hover { background: var(--interactive-accent-hover); color: var(--text-on-accent); }
 .era-view .era-primary.era-complete { background: var(--background-modifier-hover); color: var(--text-normal); }
+.era-view .era-language { height: 32px; max-width: 100%; padding: 4px 8px; border: 1px solid var(--era-line); border-radius: 7px; background: var(--era-paper); color: var(--text-normal); font: inherit; font-size: 12px; }
+.era-view .era-language:focus-visible { outline: 2px solid var(--interactive-accent); outline-offset: 3px; }
 .era-layers { display: flex; gap: 3px; padding: 3px; border: 1px solid var(--era-line); border-radius: 10px; }
 .era-layers .era-button { height: 27px; }
 .era-view .era-layers .era-button[aria-pressed="true"] { background: var(--background-modifier-hover); color: var(--text-normal); }

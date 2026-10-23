@@ -6,6 +6,13 @@ const { createHash, randomUUID } = require('crypto');
 const { setImmediate } = require('timers');
 const TYPE = 'english-reading-assistant';
 const VERSION = 'spacy-en-sm-3.8.0-r5';
+const VERSIONS = { en: VERSION, es: 'spacy-es-sm-3.8.0-r1' };
+const LANGUAGE_NAMES = { en: '英语', es: '西语' };
+const wordPart = text => /[\p{L}\p{M}'’\-]/u.test(text);
+const analysisKey = (texts, language = 'en') => {
+  if (!Object.hasOwn(VERSIONS, language)) throw Error('仅支持英语或西语。');
+  return hash(language + VERSIONS[language] + JSON.stringify(texts));
+};
 const hash = text => createHash('sha256').update(text).digest('hex');
 const today = () => new Date().toLocaleDateString('sv-SE');
 const roles = { main: '主句谓语', subordinate: '从句谓语', nonfinite: '非谓语动词' };
@@ -30,9 +37,9 @@ function textNodes(el) {
   for (let node; (node = walker.nextNode());) if (!node.parentElement.closest(SKIP)) out.push(node);
   return out;
 }
-function valid(result, texts) {
-  if (result?.version !== VERSION || result.blocks?.length !== texts.length) return false;
-  return result.blocks.every((block, i) => ['groups', 'predicates', 'sentences'].every(key => {
+function valid(result, texts, language = 'en') {
+  if (!Object.hasOwn(VERSIONS, language) || result?.version !== VERSIONS[language] || (result.language || 'en') !== language || !Array.isArray(result.blocks) || result.blocks.length !== texts.length) return false;
+  return result.blocks.every((block, i) => block && ['groups', 'predicates', 'sentences'].every(key => {
     if (!Array.isArray(block[key])) return false;
     let end = 0;
     return block[key].every(s => {
@@ -51,8 +58,8 @@ function locate(text, quote, before = '', after = '') {
   return contextual.length === 1 ? contextual[0] : -1;
 }
 function vocabTarget(text) {
-  if (!/^[a-z]+(?:[-'][a-z]+)*(?: [a-z]+(?:[-'][a-z]+)*){0,2}$/i.test(text) || text.length > 80) throw Error('请选择完整的英文单词或最多三个词的短语。');
-  return text.toLowerCase();
+  if (!/^[\p{Script=Latin}\p{M}]+(?:[-'’][\p{Script=Latin}\p{M}]+)*(?: [\p{Script=Latin}\p{M}]+(?:[-'’][\p{Script=Latin}\p{M}]+)*){0,2}$/u.test(text) || !/\p{Script=Latin}/u.test(text) || /^\p{M}/u.test(text) || /[ '\-’]\p{M}/u.test(text) || text.length > 80) throw Error('请选择完整的英语或西语单词，或最多三个词的短语。');
+  return text.normalize('NFC').toLowerCase();
 }
 function linkCandidates(raw, quote, cache) {
   const frontmatter = raw.match(/^\uFEFF?---\r?\n[\s\S]*?\r?\n(?:---|\.\.\.)\s*(?:\r?\n|$)/)?.[0].length || 0;
@@ -60,7 +67,7 @@ function linkCandidates(raw, quote, cache) {
   const hits = [];
   for (let start = raw.indexOf(quote, frontmatter); start >= 0; start = raw.indexOf(quote, start + quote.length)) {
     const end = start + quote.length;
-    if (/[a-z'\\-]/i.test(raw[start - 1] || '') || /[a-z'-]/i.test(raw[end] || '') || excluded.some(([a, b]) => start < b && end > a)) continue;
+    if ((wordPart(raw[start - 1] || '') || raw[start - 1] === '\\') || wordPart(raw[end] || '') || excluded.some(([a, b]) => start < b && end > a)) continue;
     hits.push({ start, end });
   }
   return hits;
@@ -285,9 +292,10 @@ class Reader extends FileView {
     if (generation !== this.generation) return;
     this.sourceHash = hash(raw); this.sourceRaw = raw; this.stale = false; this.linkHistory = [];
     this.renderedPath = this.file.path;
+    this.language = this.plugin.data.languages?.[this.file.path] === 'es' ? 'es' : 'en';
     const header = this.contentEl.createDiv('era-header');
     const title = header.createDiv('era-title');
-    title.createSpan({ cls: 'era-eyebrow', text: '英文精读' });
+    title.createSpan({ cls: 'era-eyebrow', text: '英／西语精读' });
     const metadata = this.app.metadataCache.getFileCache(this.file);
     const displayTitle = metadata?.frontmatter?.title || metadata?.headings?.find(h => h.level === 1)?.heading || this.file.basename;
     title.createEl('h2', { text: String(displayTitle), attr: { title: String(displayTitle) } });
@@ -296,6 +304,13 @@ class Reader extends FileView {
     this.button(links, '刷新', () => this.render(), 'refresh-cw');
     this.button(links, '搜索正文', () => this.openSearch(), 'search');
     const bar = this.contentEl.createDiv('era-toolbar');
+    this.languageSelect = bar.createEl('select', { cls: 'era-language', attr: { 'aria-label': '文章语言', title: '按文章选择分析语言；混合文章请拆分后分析' } });
+    for (const [value, text] of Object.entries(LANGUAGE_NAMES)) this.languageSelect.createEl('option', { value, text });
+    this.languageSelect.value = this.language;
+    this.languageSelect.addEventListener('change', () => {
+      try { this.setLanguage(this.languageSelect.value); }
+      catch (error) { this.languageSelect.value = this.language; this.status(error.message, 'error'); }
+    });
     this.analyzeButton = this.button(bar, '分析文章', () => this.analyze(), 'scan-text'); this.analyzeButton.addClass('era-primary');
     const toggles = bar.createDiv({ cls: 'era-layers', attr: { role: 'group', 'aria-label': '阅读辅助显示' } });
     for (const [key, label, icon] of [['groups', '意群', 'align-left'], ['verbs', '谓语', 'baseline'], ['nonfinite', '显示非谓语', 'italic']]) {
@@ -428,6 +443,21 @@ class Reader extends FileView {
     await this.showQuestions();
     this.refreshAgentContext();
   }
+  setLanguage(language) {
+    if (!Object.hasOwn(VERSIONS, language)) throw Error('仅支持英语或西语。');
+    if (this.analysisTask || this.linkWriting) throw Error('正在分析或保存标词，请完成后再切换语言。');
+    if (language === this.language) return;
+    this.clearSentence(); this.clearSearchHighlight();
+    for (const mark of this.article.querySelectorAll('.era-mark')) mark.replaceWith(...mark.childNodes);
+    this.article.normalize(); this.article.classList.remove('era-colors');
+    this.lastWordRange = null; this.analysisReady = false; this.language = language;
+    this.plugin.data.languages ||= {};
+    this.plugin.data.languages[this.file.path] = language;
+    if (this.languageSelect) this.languageSelect.value = language;
+    if (this.analyzeButton) { this.analyzeButton.querySelector('.era-button-label').textContent = '分析文章'; this.analyzeButton.classList.remove('era-complete'); }
+    this.plugin.scheduleFlush(); this.syncLayers();
+    this.status(`已选择${LANGUAGE_NAMES[language]} · 点击「分析文章」；原文、摘录和手札保持不变。`);
+  }
   analyze() {
     if (this.analysisTask) return this.analysisTask;
     const task = this.analyzeCurrent(); this.analysisTask = task;
@@ -438,7 +468,8 @@ class Reader extends FileView {
     if (this.stale) throw Error('原文已变化，请先重新读取。');
     if (this.analysisReady) { this.article.classList.add('era-colors'); this.status('分析已就绪 · 已读取缓存，可切换意群和谓语显示。'); return; }
     if (this.article.hasAttribute('aria-busy')) throw Error('文章还在打开，请稍后再分析。');
-    const generation = this.generation;
+    const generation = this.generation, language = this.language || 'en';
+    this.languageSelect.disabled = true;
     const label = this.analyzeButton.querySelector('.era-button-label'); label.textContent = '正在分析…';
     this.status('正在准备阅读辅助…', 'busy');
     await yieldUI();
@@ -446,23 +477,24 @@ class Reader extends FileView {
     try {
     // Only an interrupted first render can leave partial decorations.
     if (this.article.querySelector('.era-mark')) {
-      for (const mark of this.article.querySelectorAll('.era-mark')) mark.replaceWith(mark.ownerDocument.createTextNode(mark.textContent));
+      for (const mark of this.article.querySelectorAll('.era-mark')) mark.replaceWith(...mark.childNodes);
       this.article.normalize();
     }
-    const elements = [...this.article.querySelectorAll('p,li,td,th')].filter(el => !el.closest(SKIP) && !el.querySelector('p,li,table,pre') && /[a-zA-Z]/.test(el.textContent));
+    const elements = [...this.article.querySelectorAll('p,li,td,th')].filter(el => !el.closest(SKIP) && !el.querySelector('p,li,table,pre') && /\p{Script=Latin}/u.test(el.textContent));
     const texts = elements.map(el => textNodes(el).map(n => n.data).join(''));
-    const key = hash(VERSION + JSON.stringify(texts));
+    const key = analysisKey(texts, language);
     const cache = `${this.plugin.manifest.dir}/cache/${key}.json`;
     let result;
     if (await this.app.vault.adapter.exists(cache)) {
       try { result = JSON.parse(await this.app.vault.adapter.read(cache)); } catch { /* Corrupt cache is rebuilt. */ }
     }
-    let cached = valid(result, texts);
+    if (generation !== this.generation || this.stale) return;
+    let cached = valid(result, texts, language);
     if (!cached) {
       this.status(`正在本地分析 ${texts.length} 段，文章仍可阅读…`, 'busy');
-      try { result = await this.plugin.runAnalyzer(texts, child => this.worker = child); }
+      try { result = await this.plugin.runAnalyzer(texts, child => this.worker = child, language); }
       finally { if (generation === this.generation) this.worker = null; }
-      if (!valid(result, texts)) throw Error('分析区间与原文不一致，已拒绝标色。');
+      if (!valid(result, texts, language)) throw Error('分析区间与原文不一致，已拒绝标色。');
       await this.plugin.mkdir(`${this.plugin.manifest.dir}/cache`);
       await this.app.vault.adapter.write(cache, JSON.stringify(result));
     }
@@ -476,8 +508,8 @@ class Reader extends FileView {
     }
     this.analysisReady = true; this.syncLayers();
     this.article.classList.add('era-colors');
-    this.status(`${cached ? '已读取缓存' : '本地分析完成'} · ${texts.length} 段 · 悬停动词可查看动词链。`);
-    } finally { if (generation === this.generation) { label.textContent = this.analysisReady ? '分析完成' : '分析文章'; this.analyzeButton.classList.toggle('era-complete', !!this.analysisReady); } }
+    this.status(`${LANGUAGE_NAMES[language]} · ${cached ? '已读取缓存' : '本地分析完成'} · ${texts.length} 段 · 悬停动词可查看动词链。`);
+    } finally { if (generation === this.generation) { this.languageSelect.disabled = false; label.textContent = this.analysisReady ? '分析完成' : '分析文章'; this.analyzeButton.classList.toggle('era-complete', !!this.analysisReady); } }
   }
   capture() {
     const selection = this.article.ownerDocument.getSelection();
@@ -585,7 +617,7 @@ class Reader extends FileView {
     const selection = this.article.ownerDocument.getSelection();
     const live = selection?.rangeCount ? selection.getRangeAt(0) : null;
     let range = live && !live.collapsed && this.article.contains(live.commonAncestorContainer) ? live : this.lastWordRange;
-    if (!range || range.collapsed) throw Error('请先选中正文中的英文单词。');
+    if (!range || range.collapsed) throw Error('请先选中正文中的英语或西语单词。');
     if (!this.article.contains(range.startContainer) || !this.article.contains(range.endContainer)) throw Error('请在正文中选择单词。');
     const selected = range.toString(), quote = selected.trim(); vocabTarget(quote);
     const prefix = range.cloneRange(); prefix.selectNodeContents(this.article); prefix.setEnd(range.startContainer, range.startOffset);
@@ -593,7 +625,7 @@ class Reader extends FileView {
     range = this.textRange(start, start + quote.length);
     const blocked = `${SKIP},a`;
     if ([range.startContainer, range.endContainer].some(n => (n.nodeType === 1 ? n : n.parentElement)?.closest(blocked)) || range.cloneContents().querySelector(blocked)) throw Error('已有链接、代码、公式和嵌入内容不能重复标词。');
-    if (/[a-z'-]/i.test(text[start - 1] || '') || /[a-z'-]/i.test(text[start + quote.length] || '')) throw Error('请选择完整单词。');
+    if (wordPart(text[start - 1] || '') || wordPart(text[start + quote.length] || '')) throw Error('请选择完整单词。');
     return { quote, start, end: start + quote.length, text };
   }
   async sourcePosition(selected, raw, file) {
@@ -894,7 +926,7 @@ class ReadingPlugin extends Plugin {
       if (this.data.parkedDrafts?.[old]) { this.data.parkedDrafts[file.path] = this.data.parkedDrafts[old]; delete this.data.parkedDrafts[old]; }
       if (this.data.notes[old]) { this.data.notes[file.path] = this.data.notes[old]; delete this.data.notes[old]; }
       if (this.data.goals?.[old]) { this.data.goals[file.path] = this.data.goals[old]; delete this.data.goals[old]; }
-      for (const key of ['agentChats', 'agentUndo']) if (this.data[key]?.[old]) { this.data[key][file.path] = this.data[key][old]; delete this.data[key][old]; }
+      for (const key of ['agentChats', 'agentUndo', 'languages']) if (this.data[key]?.[old]) { this.data[key][file.path] = this.data[key][old]; delete this.data[key][old]; }
       for (const q of this.questions) if (q.file === old) q.file = file.path;
       this.flush().catch(e => new Notice(e.message));
     }));
@@ -963,7 +995,8 @@ class ReadingPlugin extends Plugin {
     }
     this.data.notes[source.path] = target; return file;
   }
-  runAnalyzer(texts, onChild = () => {}) {
+  runAnalyzer(texts, onChild = () => {}, language = 'en') {
+    if (!Object.hasOwn(VERSIONS, language)) return Promise.reject(Error('仅支持英语或西语。'));
     const base = this.app.vault.adapter.getBasePath();
     return new Promise((resolve, reject) => {
       const child = spawn(this.pythonPath, [path.join(base, this.manifest.dir, 'analyzer.py')], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, PYTHONIOENCODING: 'utf-8' } });
@@ -975,10 +1008,10 @@ class ReadingPlugin extends Plugin {
       child.on('error', error => { clearTimeout(timer); reject(Error(`本地分析器不可用：${error.message}`)); });
       child.stdin.on('error', () => {});
       child.on('close', code => { clearTimeout(timer); if (code !== 0) return reject(Error(`本地分析失败：${errors || code}`)); try { resolve(JSON.parse(output)); } catch { reject(Error('分析器返回了无效数据。')); } });
-      child.stdin.end(JSON.stringify({ texts }), 'utf8');
+      child.stdin.end(JSON.stringify({ texts, language }), 'utf8');
     });
   }
   onunload() { for (const restore of this.outlineAdapters?.values() || []) restore(); this.outlineAdapters?.clear(); this.app.workspace.detachLeavesOfType(TYPE); this.flush().catch(e => console.error('阅读助手草稿保存失败', e)); }
 }
 module.exports = ReadingPlugin;
-module.exports.checks = { valid, locate, hash, vocabTarget, linkCandidates, applyLinkPatch, noteEntries, updatedEntry, replaceEntry };
+module.exports.checks = { Reader, analysisKey, wordPart, valid, locate, hash, vocabTarget, linkCandidates, applyLinkPatch, noteEntries, updatedEntry, replaceEntry };
