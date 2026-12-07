@@ -5,8 +5,8 @@ const sandbox = { module: { exports: {} }, process, Buffer, setTimeout, clearTim
 } : require(name) };
 vm.runInNewContext(fs.readFileSync(__dirname + '/main.js', 'utf8'), sandbox);
 const { Reader, analysisKey, wordPart, valid, hash, vocabTarget, linkCandidates, applyLinkPatch } = sandbox.module.exports.checks;
-const versions = { en: 'spacy-en-sm-3.8.0-r5', es: 'spacy-es-sm-3.8.0-r1' };
-const result = (text, language) => ({ language, version: versions[language], blocks: [{ groups: [{ start: 0, end: text.length, text }], sentences: [{ start: 0, end: text.length, text }], predicates: [] }] });
+const versions = { en: 'spacy-en-sm-3.8.0-r6', es: 'spacy-es-sm-3.8.0-r2' };
+const result = (text, language) => ({ language, version: versions[language], blocks: [{ groups: [{ start: 0, end: text.length, text }], sentences: [{ start: 0, end: text.length, text }], predicates: [], core: [], signals: [] }] });
 let passed = 0;
 function check(name, action) { action(); passed++; console.log(`PASS: ${name}`); }
 check('unknown languages are rejected before hashing or validating', () => {
@@ -65,16 +65,16 @@ check('language switch clears annotations and persists only the current article 
   let removed = false, normalized = false, flushed = 0, cleared = 0;
   const textNode = { textContent: 'texto' }, anchor = { tagName: 'A', textContent: 'linked' };
   const mark = { textContent: 'textolinked', childNodes: [textNode, anchor], replaceWith: (...nodes) => { assert.strictEqual(nodes[0], textNode); assert.strictEqual(nodes[1], anchor); removed = true; } };
-  const data = { languages: { 'current.md': 'en', 'other.md': 'es' }, drafts: { 'current.md': { text: 'answer', excerpts: [{ quote: 'texto' }] } }, agentUndo: { 'current.md': { text: 'old' } } };
-  const before = JSON.stringify(data.drafts), undo = JSON.stringify(data.agentUndo), history = [{ inserted: '[[texto]]' }];
-  const reader = Object.assign(Object.create(Reader.prototype), { language: 'en', file: { path: 'current.md' }, analysisReady: true, linkHistory: history,
+  const data = { languages: { 'current.md': 'en', 'other.md': 'es' }, drafts: { 'current.md': { text: 'answer', excerpts: [{ quote: 'texto' }] } } };
+  const before = JSON.stringify(data.drafts), history = [{ inserted: '[[texto]]' }];
+  const reader = Object.assign(Object.create(Reader.prototype), { language: 'en', lens: 'plain', file: { path: 'current.md' }, analysisReady: true, linkHistory: history,
     article: { querySelectorAll: () => [mark], normalize: () => { normalized = true; }, classList: { remove: value => assert.equal(value, 'era-colors') } },
-    plugin: { data, scheduleFlush: () => { flushed++; } }, clearSentence: () => { cleared++; }, clearSearchHighlight: () => { cleared++; }, syncLayers() {}, status() {} });
+    plugin: { data, scheduleFlush: () => { flushed++; } }, clearSentence: () => { cleared++; }, clearSearchHighlight: () => { cleared++; }, syncLangUI() {}, syncLensUI() {} });
   reader.setLanguage('es');
   assert(removed && normalized); assert.equal(cleared, 2); assert.equal(flushed, 1);
   assert.equal(reader.language, 'es'); assert.equal(reader.analysisReady, false);
   assert.equal(data.languages['current.md'], 'es'); assert.equal(data.languages['other.md'], 'es');
-  assert.equal(JSON.stringify(data.drafts), before); assert.equal(JSON.stringify(data.agentUndo), undo); assert.strictEqual(reader.linkHistory, history);
+  assert.equal(JSON.stringify(data.drafts), before); assert.strictEqual(reader.linkHistory, history);
 });
 async function checkAsync(name, action) { await action(); passed++; console.log(`PASS: ${name}`); }
 (async () => {

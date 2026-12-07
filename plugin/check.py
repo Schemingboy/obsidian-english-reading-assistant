@@ -30,7 +30,7 @@ for (text, expected), block in zip(samples, result['blocks']):
     if 'heated water' in text:
         assert actual.get('heated') not in ('main', 'subordinate'), actual
     utf16 = text.encode('utf-16-le')
-    for kind in ['groups', 'predicates']:
+    for kind in ['groups', 'predicates', 'core', 'signals']:
         previous = 0
         for span in block[kind]:
             assert span['start'] >= previous
@@ -92,3 +92,36 @@ for (text, phrases, boundary), block in zip(reading_samples, blocks):
     if 'B.C. Athens' in text:
         assert len(block['sentences']) == 1, block['sentences']
 print(json.dumps({'reading_contracts': len(reading_samples), 'status': 'passed'}))
+
+spine_samples = [
+    (
+        'Moving south while braving high winds that reached 120 degrees, William Loftus led a small expedition.',
+        [('subject', 'William Loftus'), ('predicate', 'led'), ('complement', 'a small expedition')],
+        [('time', 'while'), ('relative', 'that')],
+    ),
+    (
+        'A plan that looks simple may fail when the conditions change.',
+        [('subject', 'A plan'), ('predicate', 'may fail')],
+        [('relative', 'that'), ('time', 'when')],
+    ),
+    (
+        'Although the villagers cultivated several kinds of crops in the fertile valley, they depended on trade with distant towns during the winter.',
+        [('subject', 'they'), ('predicate', 'depended'), ('complement', 'on trade')],
+        [('contrast', 'Although')],
+    ),
+    (
+        'The bridge had been damaged by heavy rain, yet she decided to take the longer path.',
+        [('subject', 'The bridge'), ('predicate', 'had been damaged'), ('subject', 'she'), ('predicate', 'decided'), ('complement', 'to take the longer path')],
+        [('contrast', 'yet')],
+    ),
+    (
+        'Farmers grew wheat, barley and peas.',
+        [('subject', 'Farmers'), ('predicate', 'grew'), ('complement', 'wheat, barley and peas')],
+        [],
+    ),
+]
+spine_blocks = analyze(spacy.load('en_core_web_sm', disable=['ner']), [s[0] for s in spine_samples])['blocks']
+for (text, exp_core, exp_signals), block in zip(spine_samples, spine_blocks):
+    assert [(c['role'], c['text']) for c in block['core']] == exp_core, (text, block['core'])
+    assert [(g['kind'], g['text']) for g in block['signals']] == exp_signals, (text, block['signals'])
+print(json.dumps({'spine_contracts': len(spine_samples), 'status': 'passed'}))

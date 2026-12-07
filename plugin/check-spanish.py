@@ -14,8 +14,10 @@ import spacy
 from analyzer import analyze
 
 
-VERSION = "spacy-es-sm-3.8.0-r1"
+VERSION = "spacy-es-sm-3.8.0-r2"
 ROLES = {"main", "subordinate", "nonfinite"}
+CORE_ROLES = {"subject", "predicate", "complement"}
+SIGNAL_KINDS = {"contrast", "cause", "condition", "time", "relative", "addition"}
 KNOWN_MODEL = {"lang": "es", "name": "core_news_sm", "version": "3.8.0"}
 # These are explicit false negatives, not alternate grammatical annotations.
 KNOWN_MODEL_ERRORS = {
@@ -132,7 +134,7 @@ def check_block(sample, block):
     if not isinstance(block, dict):
         return ["Block must be an object"]
     encoded = text.encode("utf-16-le")
-    for kind in ("groups", "predicates", "sentences"):
+    for kind in ("groups", "predicates", "sentences", "core", "signals"):
         spans = block.get(kind)
         if not isinstance(spans, list):
             failures.append(kind + " must be a list")
@@ -154,6 +156,10 @@ def check_block(sample, block):
             require(sliced == span.get("text"), kind + " span does not slice the original text")
             if kind == "predicates":
                 require(span.get("role") in ROLES, "Unknown predicate role")
+            elif kind == "core":
+                require(span.get("role") in CORE_ROLES, "Unknown core role")
+            elif kind == "signals":
+                require(span.get("kind") in SIGNAL_KINDS, "Unknown signal kind")
             previous = b
 
     predicates = block.get("predicates", [])
@@ -243,6 +249,25 @@ def main():
         report["failed"] = len(samples) - report["passed"]
         report["known_model_errors"] = sum(r["known_model_error"] for r in report["results"])
         report["unexpected_failures"] = report["failed"] - report["known_model_errors"]
+        by_name = {r["name"]: r["block"] for r in report["results"] if isinstance(r["block"], dict)}
+        spine_expectations = {
+            "relative_clause": ([("subject", "El libro"), ("predicate", "lleg\u00f3")], [("relative", "que")]),
+            "ser_noun": ([("subject", "Julia"), ("predicate", "es"), ("complement", "m\u00e9dica")], []),
+            "conditional_subjunctive": ([("predicate", "viajar\u00eda")], [("condition", "Si")]),
+            "long_clause_groups": ([("predicate", "depend\u00edan"), ("complement", "del mercado")], [("contrast", "Aunque")]),
+            "decomposed_accents": (
+                [("subject", "Mari\u0301a"), ("predicate", "preparo\u0301"), ("complement", "cafe\u0301"), ("predicate", "volvio\u0301")],
+                [],
+            ),
+        }
+        for name, (exp_core, exp_signals) in spine_expectations.items():
+            blk = by_name.get(name) or {}
+            got_core = [(c["role"], c["text"]) for c in blk.get("core", [])]
+            got_signals = [(g["kind"], g["text"]) for g in blk.get("signals", [])]
+            if got_core != exp_core:
+                contract_failures.append(f"Spanish spine mismatch on {name}: expected {exp_core}, got {got_core}")
+            if got_signals != exp_signals:
+                contract_failures.append(f"Spanish signal mismatch on {name}: expected {exp_signals}, got {got_signals}")
         report["status"] = "failed"
         if not contract_failures:
             if not report["failed"]:
