@@ -1,109 +1,64 @@
 # 精读 · Obsidian
 
-为任意英语或西班牙语 Markdown 打开沉浸式精读视图：**原文 / 意群 / 句骨**三透镜切换、原地**拆句**、一步**标词**双链、**摘录**手札、**问题**追踪与一键**带给 AI**。分析全程离线，不修改原文；只有主动标词才写入双链，手札保存为独立 Markdown。
+在 Obsidian 里直接精读英／西语长文——本地秒拆长难句，读完不改动原文。
 
-当前版本 **1.2.0**（免 Python 内联 WASM SIMD128/FMA + 多核 Web Worker 离线句法引擎，Windows 验证通过；核心插件仅 3 文件约 353 KB，按需下载约 3.0 MB／语种离线包，95 KB 长章节离线分析提速超 **100×**）。
-
-## 核心体验
+`桌面端插件` · `零 Python 完全离线` · `英语 / 西语` · `v1.2.0`
 
 ![日间句骨与拆句](docs/reading-light.png)
 ![夜间意群与问题](docs/reading-dark.png)
 
-### 三透镜分段单选
+## 它能帮你做什么
 
-顶栏居中仅保留一个分段控制器，按当下阅读状态一键切换：
+### 三种视角，随阅读状态切换
 
-- **原文**：纯净书版排版，无任何标色干扰，检验裸读心流。
-- **意群**：交替青绿／暖沙底色与 `0.10em` 呼吸间隙组织意象（色块自动收边至文字内容，首尾空格与逗号／句号／引号／破折号／括号等标点不铺底色），搭配主干谓语实线与从句谓语双线；非谓语可在右侧选项中按需开启。
-- **句骨**：图形—背景分层直击「谁干了什么」。主干（**主语**、**谓语**、**宾／表**）保持全对比度与清晰锚定，从句与逻辑**路标**（`Although` / `because` / `that` / `cuando` / `aunque` / `sin embargo` 等）以柔和暖陶色标出结构转折，其余修饰柔和退后（仍满足 WCAG AA ≥ 4.5:1）。
+顶栏一键切换，不打断心流：
 
-### 原地拆句
+- **原文**：干净的书版排版，无任何标色干扰。
+- **意群**：用冷暖淡色块把长句切成自然停顿的语块，标出主干与从句谓语（色块紧贴文字本身，不涂空格与标点）；非谓语按需开启。
+- **句骨**：柔和压暗修饰成分，只把「谁干了什么」（主语、谓语、宾／表）和转折／因果／从句路标拎到前面，长难句一眼见主干。
 
-在任意句子上按 `Alt + 点击`，或选中文字后在浮动栏点**拆句**，正文底部即展开该句结构托盘——清晰列出**主干**、**路标**与完整**动词链**，同时在原文高亮该句全部谓语与非谓语。按 `Esc` 立即收起，不打断滚动位置，也不改动原文偏移。
+### 卡壳的长句，原地拆开
 
-### 选区浮动栏与无摩擦标词
+`Alt + 点击` 任意句子（或选中后在浮动栏点**拆句**），底部原地展开该句的主干、路标与完整动词链，按 `Esc` 收起——不跳页、不丢滚动位置。
 
-- **自动语言识别与后台分析**：首次打开文章自动判别英语（`EN`）或西语（`ES`）并加载本地缓存／句法分析；点击顶栏 `EN | ES` 可手动切换并按篇记忆。
-- **就地浮动栏**：选中英文或西语单词／短语（最多 3 词），选区上方浮出**标词**、**摘录**、**拆句**；选中长句则提供**摘录**、**拆句**、**带给 AI**。
-- **键盘捷径**：选词后 1.5 秒内连按两次 `[`、`]`、`{` 或 `}` 立即写入 `[[word]]` 双链；支持西语重音字母、`ñ` 与 NFD 组合重音；顶栏**撤销**按钮仅在有撤销记录时出现，逐次无损复原。
-- **原生联动**：支持 Obsidian 原生页面预览（默认 `Ctrl/Command + 悬停`）、原生核心大纲定位与滚动高亮、`Ctrl/Command + F` 页内查找。
+### 顺手标词、记手札、带给 AI
 
-### 手札、问题与带给 AI
+- **无摩擦标词**：选中单词或短语，点浮动栏或连按两次 `[` / `]` 即刻写入 `[[双链]]`（支持西语重音与组合字符，可逐次撤销）。正文绝不被自动改动，只有主动标词才写源文件。
+- **手札与问题**：右侧边栏随手摘录原句、写手札（保存为 `Notes/reading-notes/` 普通 Markdown，卸载插件照样可读），并可追踪阅读问题或置顶当前阅读目标。
+- **带给 AI**：一键整理正文、目标、选段、草稿与已标词为结构化 Markdown，直接粘贴到 Claude、ChatGPT 或 Codex。
+- **原生联动**：支持原生页面预览（`Ctrl/⌘ + 悬停`）、核心大纲定位与滚动同步，以及页内查找（`Ctrl/⌘ + F`）。
 
-- **统一纸面边栏**：浅色与深色主题均与正文共用纸面底色，仅以 1px 细线分隔，收起后进入居中专注阅读。
-- **手札**：支持多段摘录、Markdown 实时预览、`Ctrl/Command + B / I` 格式化、`Ctrl/Command + Enter` 保存，以及已保存记录原地编辑与引文跳回。正式手札保存在 `Notes/reading-notes/`，卸载插件仍完全可读。
-- **问题**：优先加载本机题库 `focus-questions.json`，否则自动提取正文问句或提供简洁导读题；顶部以图形分格条和圆点标示作答进度，支持自定**目标**固定于阅读栏上方。
-- **带给 AI**：移除重型内置 Agent 对话与密钥管理，改以顶栏与选区一键**带给 AI**——复制含 `[P1]` 段号的正文、当前目标、关注选段、手札草稿与本文已标词的结构化 Markdown，直接粘贴到 Claudian、Claude、Codex 或 ChatGPT。
+## 离线且极速
 
-## 统一功能命名
+- **零 Python，装完即用**：插件本体仅 3 个文件（约 353 KB）。首次开启分析时按需下载对应语种离线包（约 3 MB，SHA-256 校验，存在库外本机缓存目录，不污染库同步）；网络受限时支持导入本地包或配置镜像。
+- **毫秒级离线体验**：内置 WASM + 多核并发引擎。以 95 KB 真实英文教材章节为例，首屏着彩约 **5 ms**、整章分析约 **0.3 秒**，视图切换与查找全程 60fps；改动段落后只重算修改过的段落。完整数据见 [性能优化与实测报告](docs/performance-optimization.md)。
+- **引擎自由选**：默认本地离线（免费、断网可用）；也可在 **Obsidian 设置 → 精读** 接入任意 OpenAI 兼容云端模型，或切回旧版 Python。
 
-| 功能名 | 作用 |
+## 安装与上手
+
+1. **安装插件**
+   - **BRAT**：添加仓库 `Schemingboy/obsidian-english-reading-assistant`。
+   - **手动安装**：从 [Releases](https://github.com/Schemingboy/obsidian-english-reading-assistant/releases/latest) 下载 `main.js`、`styles.css`、`manifest.json`，放入 `<Vault>/.obsidian/plugins/english-reading-assistant/`，在 Obsidian 设置中启用「精读」。
+2. **打开精读**：打开任意英／西语 Markdown 笔记，点左侧书本图标，或从命令面板运行「打开当前文章精读」。
+3. **自动识别语言**：首次打开自动判别 `EN` / `ES` 并按篇记忆，也可在顶栏手动切换。
+
+| 快捷键 | 作用 |
 | --- | --- |
-| **原文 / 意群 / 句骨** | 三种互斥阅读透镜（纯净排版 / 水平分组 / 垂直主干与路标） |
-| **拆句** | 展开当前句的主干、路标与动词链 |
-| **路标** | 从句与逻辑连接词提示（转折、因果、条件、时间、从句、并列） |
-| **标词 / 撤销** | 就地写入或撤回生词双链 |
-| **摘录** | 将选中原文加入当前手札 |
-| **手札 / 问题 / 目标** | 边栏记录、问题追踪与当前阅读目标 |
-| **带给 AI** | 一键复制结构化阅读上下文给外部 AI |
-| **查找 / 源文件 / 刷新 / 边栏** | 顶栏图标工具，悬停显示简短名称 |
+| `Alt + 点击` | 原地拆开当前句 |
+| 选词后连按两次 `[` / `]` | 写入生词双链 `[[word]]` |
+| `Ctrl/⌘ + F` | 页内查找 |
+| `Ctrl/⌘ + Enter` | 保存当前手札（边栏编辑区） |
+| `Esc` | 收起拆句、查找栏或浮层 |
 
-## 深浅配色与对比度
+## 隐私与边界
 
-所有颜色经 `python plugin/check-colors.py` 校验，满足 WCAG AA（≥ 4.5:1），设计依据见 [配色设计说明](docs/color-design.md)。
+- 离线模式全程本地计算，不上传任何内容；语言包与可选云端密钥均存放在库外本机目录，不写入库内 `data.json`。
+- 自动跳过带 `sensitive: true` 或 `scope: skip/meta` 的笔记，以及代码块、数学公式与嵌入内容。
+- 离线分析基于轻量统计模型（spaCy `en_core_web_sm` / `es_core_news_sm`），用于降低长文阅读阻力，不作为语法考试判分依据。
 
-| 指标 | 日间 | 夜间 |
-| --- | --- | --- |
-| 意群交替底色（青绿／暖沙） | `#e4f2ed` / `#f7edcf` | `#223c39` / `#423a29` |
-| 意群正文与三类动词最低对比度 | 5.89:1 | 6.44:1 |
-| 句骨修饰层对比度 | 5.31:1 | 5.61:1 |
-| 句骨路标对比度 | 7.06:1 | 9.03:1 |
+## 延伸文档
 
-## 零 Python 高性能离线架构与安装（1.2.0）
-
-1.2.0 内置零依赖轻量 spaCy v3.8 推理引擎（`spacy-lite`：内联 WASM SIMD128／Relaxed-FMA 算子 + 4 核 Web Worker 池 + `SharedArrayBuffer` 权重共享 + `.erac` 预打包缓存），**不再需要安装 Python 或 300 MB 运行时**。普通用户仅需安装一套约 **353 KB** 的 3 文件插件（`main.js`、`styles.css`、`manifest.json`）：
-
-- **默认 · 本地离线引擎**：首次切到「意群」或「句骨」时，阅读栏顶部出现单行提示，按需下载对应语种的 FP16 紧凑分析包（英语 `en-spacy-sm-3.8.0.era.gz` **2.95 MB**，西语 `es-spacy-sm-3.8.0.era.gz` **2.98 MB**，SHA-256 校验）；下载包与自动生成的 `.erac` 预打包缓存存放在**库外本机缓存目录**（Windows `%LOCALAPPDATA%\obsidian-jingdu\models` / macOS `~/Library/Caches/obsidian-jingdu/models`），绝不污染 Obsidian Sync 或 Syncthing。热载入仅 ~22 ms，首屏视口分析 ~5 ms，95 KB 整章分析 ~260–305 ms（较 1.1.0 提速 **100×+**），且与 Python spaCy `en_core_web_sm`（r7）／`es_core_news_sm`（r3）保持 **100% JSON 字节级一致**。完整实测数据与架构说明见 [性能优化说明](docs/performance-optimization.md)。网络受限时支持在设置或提示栏直接**导入本地包**或配置镜像地址。
-- **可选增强 · 云端接口**：在 Obsidian 设置 → 精读 中可切换为兼容 OpenAI Chat Completions 协议的高精度云端接口（无需下载任何语言包，支持 4 并发合批）；结果经确定性 UTF-16 对齐校验并按段落内容寻址持久化缓存，API 密钥仅存本机缓存目录，不写入库内 `data.json`。
-- **旧版兼容 · 本地 Python**：仍可在设置中切回原有 `analyzer.py` + `.runtime` 本地 Python 路径。
-
-### 开发者本地同步与导出语言包
-
-1. （仅重新导出 `.era.gz` 语言包时需要 Python + spaCy）：
-
-   ```powershell
-   python scripts/export-spacy-lite.py
-   ```
-
-2. 新建 `sync.local.json`（已被 Git 忽略）并同步到测试库：
-
-   ```json
-   {
-     "vault": "C:/path/to/your-vault"
-   }
-   ```
-
-   ```powershell
-   python scripts/sync.py --check
-   python scripts/sync.py
-   ```
-
-## 开发与校验
-
-```powershell
-node scripts/bundle-spacy-lite.js --check
-node plugin/check.js
-node plugin/check-language.js
-node plugin/check-spacy-lite.js
-python plugin/check-colors.py
-python scripts/check-sync.py
-python -m py_compile plugin/analyzer.py scripts/sync.py scripts/export-spacy-lite.py
-```
-
-更多实现细节见 [开发说明](docs/development.md)、[性能优化说明](docs/performance-optimization.md) 与 [更新记录](CHANGELOG.md)。
-
-## 已知边界
-
-- 本地分析采用 spaCy `en_core_web_sm`（r7）与 `es_core_news_sm`（r3）加分语言规则，是离线阅读脚手架，不能作为语法考试判分依据。
-- `es_core_news_sm` 3.8.0 在 `check-spanish.py` 的 30 句独立样本中仍保留 4 处已知小模型漏标（`cantas`、`llamé`、`Cultivan`、`Vienes`），默认严格测试会报告，显式 `--allow-known-model-errors` 仅放行此 4 处。
-- 标记 `sensitive: true` 或 `scope: skip/meta` 的笔记禁止读取正文；数学公式、代码块和嵌入内容不参与分析与标词。
+- [性能优化与实测数据](docs/performance-optimization.md) — 100× 提速架构与各环境基准数据
+- [配色与对比度设计](docs/color-design.md) — 日／夜间 WCAG AA 配色依据
+- [开发与测试指南](docs/development.md) — 目录结构、分析器协议、同步与回归校验
+- [更新记录](CHANGELOG.md) — 完整版本迭代历史
