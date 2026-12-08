@@ -2,7 +2,7 @@
 
 为任意英语或西班牙语 Markdown 打开沉浸式精读视图：**原文 / 意群 / 句骨**三透镜切换、原地**拆句**、一步**标词**双链、**摘录**手札、**问题**追踪与一键**带给 AI**。分析全程离线，不修改原文；只有主动标词才写入双链，手札保存为独立 Markdown。
 
-当前版本 **1.0.0**（桌面插件，Windows 验证通过，暂未发布至 Obsidian 社区插件目录）。
+当前版本 **1.1.0**（免 Python 纯 JS 离线句法引擎，Windows 验证通过；核心插件仅 3 文件约 222 KB，按需下载约 3.0 MB／语种离线包）。
 
 ## 核心体验
 
@@ -59,28 +59,29 @@
 | 句骨修饰层对比度 | 5.31:1 | 5.61:1 |
 | 句骨路标对比度 | 7.06:1 | 9.03:1 |
 
-## 架构瘦身与本地安装
+## 零 Python 架构与安装（1.1.0）
 
-1.0.0 将运行文件从 7 个精简为 **4 个核心文件**（`main.js`、`styles.css`、`manifest.json`、`analyzer.py`），零外部 JS 运行时依赖。
+1.1.0 内置纯 JS 轻量 spaCy v3.8 推理引擎（`spacy-lite`，零 npm 依赖），**不再需要安装 Python 或 300 MB 运行时**。普通用户仅需安装一套约 **222 KB** 的 3 文件插件（`main.js`、`styles.css`、`manifest.json`）：
 
-1. 准备本地 Python 3.13 环境与 spaCy 模型（英语必选，西语可选）：
+- **默认 · 本地离线引擎**：首次切到「意群」或「句骨」时，阅读栏顶部出现单行提示，按需下载对应语种的 FP16 紧凑分析包（英语 `en-spacy-sm-3.8.0.era.gz` **2.95 MB**，西语 `es-spacy-sm-3.8.0.era.gz` **2.98 MB**，SHA-256 校验）；下载包存放在**库外本机缓存目录**（Windows `%LOCALAPPDATA%\obsidian-jingdu\models` / macOS `~/Library/Caches/obsidian-jingdu/models`），绝不污染 Obsidian Sync 或 Syncthing。之后完全离线运行，载入约 40 ms，分析精度与 Python spaCy `en_core_web_sm`（r6）／`es_core_news_sm`（r2）100% 决策一致。网络受限时支持在设置或提示栏直接**导入本地包**或配置镜像地址。
+- **可选增强 · 云端接口**：在 Obsidian 设置 → 精读 中可切换为兼容 OpenAI Chat Completions 协议的高精度云端接口（无需下载任何语言包）；结果经确定性 UTF-16 对齐校验并按文章哈希永久缓存，API 密钥仅存本机缓存目录，不写入库内 `data.json`。
+- **旧版兼容 · 本地 Python**：仍可在设置中切回原有 `analyzer.py` + `.runtime` 本地 Python 路径。
+
+### 开发者本地同步与导出语言包
+
+1. （仅重新导出 `.era.gz` 语言包时需要 Python + spaCy）：
 
    ```powershell
-   python -m venv .runtime
-   .runtime/Scripts/python.exe -m pip install -r plugin/requirements.txt
-   .runtime/Scripts/python.exe -m pip install -r plugin/requirements-spanish.txt
+   python scripts/export-spacy-lite.py
    ```
 
-2. 新建 `sync.local.json`（已被 Git 忽略）：
+2. 新建 `sync.local.json`（已被 Git 忽略）并同步到测试库：
 
    ```json
    {
-     "vault": "C:/path/to/your-vault",
-     "python": "C:/path/to/this-project/.runtime/Scripts/python.exe"
+     "vault": "C:/path/to/your-vault"
    }
    ```
-
-3. 预览并同步安装：
 
    ```powershell
    python scripts/sync.py --check
@@ -90,13 +91,13 @@
 ## 开发与校验
 
 ```powershell
+node scripts/bundle-spacy-lite.js --check
 node plugin/check.js
 node plugin/check-language.js
+node plugin/check-spacy-lite.js
 python plugin/check-colors.py
 python scripts/check-sync.py
-python -m py_compile plugin/analyzer.py scripts/sync.py
-.runtime/Scripts/python.exe plugin/check.py
-.runtime/Scripts/python.exe plugin/check-spanish.py --allow-known-model-errors
+python -m py_compile plugin/analyzer.py scripts/sync.py scripts/export-spacy-lite.py
 ```
 
 更多实现细节见 [开发说明](docs/development.md) 与 [更新记录](CHANGELOG.md)。

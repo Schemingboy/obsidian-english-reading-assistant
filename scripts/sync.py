@@ -12,7 +12,7 @@ from datetime import datetime
 
 ROOT = Path(__file__).resolve().parents[1]
 CODE = ['main.js', 'styles.css', 'manifest.json', 'analyzer.py']
-MIRROR = CODE + ['requirements-spanish.txt', 'check-spanish.py', 'check-language.js', 'requirements.txt', 'check.js', 'check.py', 'check-colors.py']
+MIRROR = CODE + ['spacy-lite.js', 'check-spacy-lite.js', 'requirements-spanish.txt', 'check-spanish.py', 'check-language.js', 'requirements.txt', 'check.js', 'check.py', 'check-colors.py']
 
 
 def digest(content):

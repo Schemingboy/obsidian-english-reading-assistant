@@ -5,8 +5,33 @@ const sandbox = { module: { exports: {} }, process, Buffer, require: name => nam
   registerHoverLinkSource(id, options) { this.hoverSource = { id, options }; }
 }, FileView: class {}, PluginSettingTab: class {} } : name === 'module' ? { createRequire: () => require } : require(name) };
 vm.runInNewContext(fs.readFileSync(__dirname + '/main.js', 'utf8'), sandbox);
-const { valid, locate, hash, vocabTarget, linkCandidates, applyLinkPatch, detectLanguage, buildAiBundle } = sandbox.module.exports.checks;
+const { valid, locate, hash, vocabTarget, linkCandidates, applyLinkPatch, detectLanguage, buildAiBundle, alignCloudBlock, PACKS, CLOUD_VERSIONS, analysisVersion, spacyLite } = sandbox.module.exports.checks;
 const { noteEntries, updatedEntry, replaceEntry } = sandbox.module.exports.checks;
+assert(spacyLite && typeof spacyLite.analyzeAsync === 'function', 'embedded spacyLite engine must be present');
+assert.match(PACKS.en.sha256, /^[0-9a-f]{64}$/);
+assert.match(PACKS.es.sha256, /^[0-9a-f]{64}$/);
+assert.equal(analysisVersion('en', 'local'), 'spacy-en-sm-3.8.0-r6');
+assert.equal(analysisVersion('es', 'cloud'), CLOUD_VERSIONS.es);
+const cloudSrc = 'Although the rain delayed the train, she arrived on time.';
+const cloudBlock = alignCloudBlock(cloudSrc, {
+  groups: ['Although the rain delayed the train,', 'she arrived on time.'],
+  predicates: [{ text: 'delayed', role: 'subordinate', chain: 'delayed' }, { text: 'arrived', role: 'main', chain: 'arrived' }],
+  core: [{ text: 'she', role: 'subject' }, { text: 'arrived', role: 'predicate' }],
+  signals: [{ text: 'Although', kind: 'contrast' }],
+  sentences: [cloudSrc]
+});
+assert(valid({ version: CLOUD_VERSIONS.en, language: 'en', blocks: [cloudBlock] }, [cloudSrc], 'en', CLOUD_VERSIONS.en));
+assert.equal(cloudBlock.groups.map(g => g.text).join(''), cloudSrc);
+// Word boundary protection: "is" must not match inside "this".
+const wbSrc = 'This list is clear.';
+const wbBlock = alignCloudBlock(wbSrc, {
+  groups: [wbSrc],
+  predicates: [{ text: 'is', role: 'main', chain: 'is' }],
+  core: [{ text: 'This list', role: 'subject' }, { text: 'is', role: 'predicate' }, { text: 'clear', role: 'complement' }],
+  signals: []
+});
+assert.equal(wbBlock.predicates[0].start, wbSrc.indexOf(' is ') + 1);
+assert(valid({ version: CLOUD_VERSIONS.en, language: 'en', blocks: [wbBlock] }, [wbSrc], 'en', CLOUD_VERSIONS.en));
 assert.equal(locate('same same', 'same'), -1);
 assert.equal(locate('one same two same end', 'same', 'two ', ' end'), 13);
 assert.equal(locate('changed', 'old'), -1);
@@ -96,4 +121,43 @@ console.log('PASS: safe vocabulary target, frontmatter/link exclusions, exact oc
   const broken = saved.replace(/<!-- era:[A-Za-z0-9+/=]+ -->/, '<!-- era:invalid -->');
   assert.equal(noteEntries(broken).length, 0);
   console.log('PASS: saved-note updates reject conflicts/ambiguity, preserve other content, support Markdown headings and CRLF, and retain stable identity.');
+
+  // End-to-end zero-Python engine routing & missing-pack / cloud-unconfigured errors
+  const os = require('os'), pathMod = require('path');
+  const tmpDir = fs.mkdtempSync(pathMod.join(os.tmpdir(), 'era-check-'));
+  try {
+    plugin.modelsDir = () => pathMod.join(tmpDir, 'models');
+    plugin.secretsPath = () => pathMod.join(tmpDir, 'secrets.json');
+    plugin.loadedModels = new Map();
+    plugin.data.engineConfig = { engine: 'local' };
+    let missingErr = null;
+    try { await plugin.runAnalyzer(['She is reading.'], () => {}, 'en'); }
+    catch (e) { missingErr = e; }
+    assert.equal(missingErr?.code, 'PACK_MISSING');
+    assert.equal(missingErr?.language, 'en');
+
+    plugin.data.engineConfig = { engine: 'cloud', cloudBaseUrl: 'https://api.example.com/v1', cloudModel: 'demo' };
+    let cloudErr = null;
+    try { await plugin.runAnalyzer(['She is reading.'], () => {}, 'en'); }
+    catch (e) { cloudErr = e; }
+    assert.equal(cloudErr?.code, 'CLOUD_UNCONFIGURED');
+
+    // If local exported packs exist in repo .local/models, test full import + zero-Python inference!
+    const enPack = pathMod.join(__dirname, '..', '.local', 'models', 'en-spacy-sm-3.8.0.era.gz');
+    if (fs.existsSync(enPack)) {
+      const enBytes = new Uint8Array(fs.readFileSync(enPack));
+      await assert.rejects(() => plugin.importPackBuffer('es', enBytes), /英语分析包/);
+      await plugin.importPackBuffer('en', enBytes);
+      assert(plugin.packStatus('en').installed);
+      plugin.data.engineConfig = { engine: 'local' };
+      const out = await plugin.runAnalyzer(['A plan that looks simple may fail when the conditions change.'], () => {}, 'en');
+      assert(valid(out, ['A plan that looks simple may fail when the conditions change.'], 'en'));
+      assert.deepEqual(out.blocks[0].core.map(c => [c.role, c.text]), [['subject', 'A plan'], ['predicate', 'may fail']]);
+      console.log('PASS: zero-Python local JS engine, pack import validation, and missing-pack/cloud guards verified.');
+    } else {
+      console.log('PASS: missing-pack and cloud-unconfigured guards verified (no .local/models packs in checkout).');
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 })().catch(error => { console.error(error); process.exitCode = 1; });

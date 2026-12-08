@@ -13,8 +13,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
+      - run: node scripts/bundle-spacy-lite.js --check
       - run: node plugin/check.js
       - run: node plugin/check-language.js
       - run: python plugin/check-colors.py
       - run: python scripts/check-sync.py
-      - run: python -m py_compile plugin/analyzer.py scripts/sync.py
+      - run: python -m py_compile plugin/analyzer.py scripts/sync.py scripts/export-spacy-lite.py

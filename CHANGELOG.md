@@ -1,5 +1,12 @@
 # 更新记录
 
+## 1.1.0 — 2026-12-08（免 Python 纯 JS 离线引擎与可选云端增强）
+
+- **免 Python 纯 JS 句法推理引擎（`spacy-lite`）**：零依赖实现 spaCy v3.8 完整推理管线（Tokenizer + MurmurHash64A + MurmurHash3 + 6×HashEmbed + MaxoutWindowEncoder + Tagger/Morphologizer + ArcEager + Deprojectivize + AttributeRuler + r6/r2 阅读规则），经 `scripts/bundle-spacy-lite.js` 内联进 `plugin/main.js`，社区插件分发仅需 3 文件约 222 KB。
+- **FP16 紧凑语言包导出器（`scripts/export-spacy-lite.py`）**：剥离未使用的 `ner` / `lemmatizer` 与冗余词表，将权重压缩为 IEEE-754 Float16 + gzip 紧凑包——英语 `en-spacy-sm-3.8.0.era.gz` **2.95 MB**、西语 `es-spacy-sm-3.8.0.era.gz` **2.98 MB**（较原 251 MB Python `.runtime` 缩小 85×）；冷启动加载仅 ~40 ms，在 43 项英语与 30 项西语（含 5 项西语句骨）及 14 句复杂长难句对照测试中与 Python FP32 保持 **100% JSON 完全一致**。
+- **按需下载与库外缓存**：缺失语言包时在正文上方展示单行提示栏（支持在线下载 + SHA-256 校验、导入本地包、镜像地址或跳转设置）；下载包存放于系统本机缓存目录（库外，不进入 Obsidian Sync / Syncthing）；未下载包时「原文」「手札」「问题」「标词」完全可用。
+- **可选「云端接口」引擎与旧版 Python 兼容**：Obsidian 设置 → 精读 提供统一引擎选择（本地离线 / 云端接口 / 本地 Python）。云端引擎通过确定性 UTF-16 子串对齐器（`alignCloudBlock`）校验并按文章哈希永久缓存，API 密钥仅保存于本机缓存目录（或 Obsidian `SecretStorage`），不写入库内 `data.json`。
+
 ## 1.0.0 — 2026-12-08（第一性原理大迭代）
 
 - **三透镜分段阅读**：顶栏统一为单一 48px 导航栏与「原文／意群／句骨」分段单选（带平滑滑动指示器，键盘切换零动画），移除 5 行冗余顶栏、eyebrow 标签、说明小字与常驻状态行。

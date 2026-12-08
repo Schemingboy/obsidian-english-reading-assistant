@@ -406,6 +406,48 @@
 .era-goal-tools { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
 .era-goal-tools .era-icon-btn { width: 24px; height: 24px; }
 
+/* On-demand language pack / engine inline bar (hidden unless pack or cloud key is missing) */
+.era-pack-bar {
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--era-line);
+  background: var(--era-surface-subtle);
+}
+
+.era-pack-inner {
+  max-width: 752px;
+  margin: 0 auto;
+  padding: 8px 36px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.era-pack-text {
+  flex: 1 1 220px;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--text-normal);
+}
+
+.era-pack-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.era-pack-actions .era-btn {
+  height: 28px;
+  font-size: 12.5px;
+  padding: 0 10px;
+}
+
+.era-pack-actions .era-icon-btn {
+  width: 26px;
+  height: 26px;
+}
+
 /* Inline search bar */
 .era-search {
   flex-shrink: 0;
