@@ -2,7 +2,7 @@
 
 ## 文件与依赖（1.1.0 免 Python 纯 JS 架构）
 
-1.1.0 内置零依赖纯 JS spaCy v3.8 推理引擎（`plugin/spacy-lite.js`，由 `scripts/bundle-spacy-lite.js` 同步内联至 `plugin/main.js`），对外分发仅需 **3 个标准 Obsidian 插件文件**（`main.js`、`styles.css`、`manifest.json`，合计约 222 KB），零外部 npm 运行时依赖：
+1.1.0 内置零依赖纯 JS spaCy v3.8 推理引擎（`plugin/spacy-lite.js`，由 `scripts/bundle-spacy-lite.js` 同步内联至 `plugin/main.js`），对外分发仅需 **3 个标准 Obsidian 插件文件**（`main.js`、`styles.css`、`manifest.json`，合计约 235 KB），零外部 npm 运行时依赖：
 
 - `plugin/main.js`：Obsidian 插件主入口、`Reader`（`FileView`）、内联 `spacy-lite` 引擎、按需语言包管理、可选云端引擎与 `ReadingSettingTab`。
 - `plugin/spacy-lite.js`：独立可测试的纯 JS spaCy v3.8 推理与英／西语阅读规则模块；修改后执行 `node scripts/bundle-spacy-lite.js` 同步进 `plugin/main.js`（CI 经 `--check` 强制校验一致）。
@@ -25,13 +25,13 @@
 | 配色与对比度、统一纸面边栏 | [styles.css](../plugin/styles.css)、[配色设计](color-design.md) | [check-colors.py](../plugin/check-colors.py)、`impeccable detect`、`scan-copy.py` |
 | 源码同步与冲突保护 | [sync.py](../scripts/sync.py) | [check-sync.py](../scripts/check-sync.py) |
 
-## 分析器协议（EN r6 / ES r2）
+## 分析器协议（EN r7 / ES r3）
 
-`analyzer.py` 接收 `{ "texts": [...], "language": "en" | "es" }`，返回：
+`spacy-lite.js`（及兼容的 `analyzer.py`）接收 `{ "texts": [...], "language": "en" | "es" }`，返回：
 
 ```json
 {
-  "version": "spacy-en-sm-3.8.0-r6",
+  "version": "spacy-en-sm-3.8.0-r7",
   "language": "en",
   "blocks": [
     {
@@ -45,9 +45,9 @@
 }
 ```
 
-- `core` 的 `role` 仅允许 `subject` / `predicate` / `complement`；主干名词短语通过 `_tight_phrase` 收紧，自动排除长从句（`relcl`/`acl`/`advcl`）与符号／emoji 节点，西语支持系词表语与 pro-drop 无显式主语。
+- `core` 的 `role` 仅允许 `subject` / `predicate` / `complement`；`r7`/`r3` 采用零词典、英西对称的结构不变量（原子词核 + 中心词邻近连续扩张 + 贴边冠词容宽 + 原子 `of`/`de` 吸收或放手 + 全或无对称并列 + 括号深度栈），杜绝短语破洞与偏心截断。
 - `signals` 的 `kind` 仅允许 `contrast` / `cause` / `condition` / `time` / `relative` / `addition`，支持多词连接短语（如 `sin embargo`、`even though`），不误标普通名词并列。
-- 缓存路径由 `analysisKey(texts, language)`（含语言、版本号与文本哈希）决定，`r6`/`r2` 自动使旧缓存失效。
+- 缓存路径由 `analysisKey(texts, language, engine)`（含语言、版本号与文本哈希）决定，`r7`/`r3` 自动使旧缓存失效。
 
 ## 可选本机题库
 

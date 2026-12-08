@@ -5,7 +5,7 @@
  * Zero external dependencies. Runs on Node.js, Electron (Obsidian Desktop), and WebView.
  */
 
-const VERSIONS = { en: 'spacy-en-sm-3.8.0-r6', es: 'spacy-es-sm-3.8.0-r2' };
+const VERSIONS = { en: 'spacy-en-sm-3.8.0-r7', es: 'spacy-es-sm-3.8.0-r3' };
 const COMPACT_WORDS = 8;
 const MIN_MODIFIER_WORDS = 3;
 const ERA_ABBREVIATIONS = new Set(['B.C.', 'A.D.', 'B.C.E.', 'C.E.']);
@@ -1602,74 +1602,425 @@ function mergeTokenRuns(doc, roleByIndex, spanFn) {
   return spans;
 }
 
-const EN_TIGHT_DEPS = new Set(['det', 'poss', 'compound', 'amod', 'nummod', 'quantmod', 'case', 'neg', 'predet', 'flat', 'fixed', 'advmod']);
-const ES_TIGHT_DEPS = new Set(['det', 'amod', 'nummod', 'flat', 'fixed', 'compound', 'case', 'neg']);
+const BRIDGE_PUNCT = new Set(['-', '\u2013', "'", '\u2019']);
+const CORE_DEPS = new Set(['compound', 'flat', 'fixed', 'neg']);
 const SKIP_ADVMOD = new Set(['when', 'where', 'why', 'how', 'however', 'therefore', 'thus', 'then', 'still', 'already', 'often', 'never', 'always']);
 const SKIP_CLAUSE_DEPS = new Set(['relcl', 'acl', 'advcl', 'ccomp', 'appos', 'parataxis', 'punct']);
-const AMOD_BLOCK_DEPS = new Set(['obl', 'prep', 'advcl', 'relcl', 'acl']);
+const AMOD_BLOCK_DEPS = new Set(['obl', 'prep', 'advcl', 'relcl', 'acl', 'obj', 'dobj', 'iobj']);
+const OF_CLAUSE_DEPS = new Set(['relcl', 'acl', 'advcl', 'ccomp', 'appos']);
+const COORD_POS = new Set(['NOUN', 'PROPN', 'PRON', 'ADJ', 'NUM']);
+const MOD_COORD_POS = new Set(['ADJ', 'NOUN', 'PROPN', 'VERB', 'NUM']);
+const EN_MOD_DEPS = new Set(['det', 'predet', 'poss', 'amod', 'nummod', 'quantmod', 'advmod']);
+const ES_MOD_DEPS = new Set(['det', 'amod', 'nummod', 'advmod', 'case']);
+const SUBMOD_DEPS = new Set(['compound', 'flat', 'fixed', 'det', 'poss', 'amod', 'nummod', 'quantmod', 'advmod', 'neg', 'case']);
 
-function tightPhrase(doc, head, language = 'en', allowOf = true, maxWords = 7, excludeDeps = null) {
-  const collected = new Set();
-  const tightDeps = language === 'es' ? ES_TIGHT_DEPS : EN_TIGHT_DEPS;
+function computeParenDepth(tokens) {
+  const depth = new Int32Array(tokens.length);
+  let d = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i].text;
+    if (t === '(' || t === '[') { d++; depth[i] = d; }
+    else if (t === ')' || t === ']') { depth[i] = d; d = Math.max(0, d - 1); }
+    else { depth[i] = d; }
+  }
+  return depth;
+}
 
-  function walk(token, depth) {
-    if (collected.has(token.i) || collected.size >= maxWords) return;
-    if ((excludeDeps && excludeDeps.has(token.dep)) ||
-        token.pos === 'SYM' || token.pos === 'PUNCT' || token.pos === 'SPACE') return;
-    if (RE_ALNUM.test(token.text)) collected.add(token.i);
+function isBridge(tokens, a, b) {
+  for (let k = a + 1; k < b; k++) {
+    const t = tokens[k];
+    if (!(t.isSpace || (t.isPunct && BRIDGE_PUNCT.has(t.text)))) return false;
+  }
+  return true;
+}
 
-    for (let c = 0; c < token.children.length; c++) {
-      const child = token.children[c];
-      const dep = child.dep.split(':')[0];
-      if ((excludeDeps && excludeDeps.has(child.dep)) || SKIP_CLAUSE_DEPS.has(dep)) continue;
-      if (tightDeps.has(child.dep)) {
-        if (child.dep === 'advmod' && SKIP_ADVMOD.has(child.lower)) continue;
-        if (child.dep === 'amod' && child.children.some(gc => AMOD_BLOCK_DEPS.has(gc.dep.split(':')[0]))) continue;
-        walk(child, depth + 1);
-      } else if (allowOf && depth === 0 && language === 'en' && child.dep === 'prep' && child.lower === 'of') {
-        const pobjs = child.children.filter(gc => gc.dep === 'pobj');
-        if (pobjs.length === 1) {
-          const sub = tightPhrase(doc, pobjs[0], 'en', false, 3);
-          if (sub.size && collected.size + sub.size + 1 <= maxWords) {
-            collected.add(child.i);
-            for (const x of sub) collected.add(x);
+function isGapPureCoord(tokens, a, b, ccSet) {
+  for (let k = a + 1; k < b; k++) {
+    const t = tokens[k];
+    if (t.isSpace || t.text === ',' || (t.isPunct && BRIDGE_PUNCT.has(t.text)) || (ccSet && ccSet.has(k))) continue;
+    return false;
+  }
+  return true;
+}
+
+function orthoWords(tokens, idxIterable) {
+  const sorted = [...idxIterable].sort((a, b) => a - b);
+  let count = 0;
+  let prev = -1;
+  for (let i = 0; i < sorted.length; i++) {
+    const idx = sorted[i];
+    const tok = tokens[idx];
+    if (!RE_ALNUM.test(tok.text)) continue;
+    if (tok.dep === 'case' && (tok.text === "'s" || tok.text === '\u2019s' || tok.text === "'" || tok.text === '\u2019')) continue;
+    if (prev >= 0 && idx === prev + 2 && (tokens[prev + 1].text === '-' || tokens[prev + 1].text === '\u2013')) {
+      prev = idx;
+      continue;
+    }
+    count++;
+    prev = idx;
+  }
+  return count;
+}
+
+function collectAtomicCore(doc, head, pDepth, excludeDeps) {
+  const { tokens } = doc;
+  const hd = pDepth[head.i];
+  const raw = new Set();
+  const visited = new Set();
+
+  function walk(tok) {
+    if (visited.has(tok.i)) return;
+    visited.add(tok.i);
+    if ((excludeDeps && excludeDeps.has(tok.dep)) ||
+        tok.pos === 'SYM' || tok.pos === 'PUNCT' || tok.pos === 'SPACE' || pDepth[tok.i] !== hd) return;
+    if (RE_ALNUM.test(tok.text)) raw.add(tok.i);
+    for (const ch of tok.children) {
+      if (pDepth[ch.i] !== hd || (excludeDeps && excludeDeps.has(ch.dep))) continue;
+      if (CORE_DEPS.has(ch.dep)) {
+        walk(ch);
+      } else if (ch.dep === 'case' && (ch.text === "'s" || ch.text === '\u2019s' || ch.text === "'" || ch.text === '\u2019')) {
+        if (RE_ALNUM.test(ch.text)) raw.add(ch.i);
+      }
+    }
+  }
+  walk(head);
+  if (!raw.size) return [];
+  const sorted = [...raw].sort((a, b) => a - b);
+  // Anchor on head if alphanumeric, otherwise take maximal contiguous cluster (handles emoji head -> flat child)
+  let anchorPos = sorted.indexOf(head.i);
+  if (anchorPos < 0) anchorPos = 0;
+  let lo = anchorPos, hi = anchorPos;
+  while (lo > 0 && isBridge(tokens, sorted[lo - 1], sorted[lo])) lo--;
+  while (hi + 1 < sorted.length && isBridge(tokens, sorted[hi], sorted[hi + 1])) hi++;
+  return sorted.slice(lo, hi + 1);
+}
+
+function collectModGroup(doc, root, pDepth, excludeDeps) {
+  const { tokens } = doc;
+  const hd = pDepth[root.i];
+  const raw = new Set();
+  const ccIdx = new Set();
+  const visited = new Set();
+  let aborted = false;
+
+  function walk(tok) {
+    if (aborted || visited.has(tok.i)) return;
+    visited.add(tok.i);
+    if ((excludeDeps && excludeDeps.has(tok.dep)) || pDepth[tok.i] !== hd) { aborted = true; return; }
+    if (tok.pos === 'SYM' || tok.pos === 'PUNCT' || tok.pos === 'SPACE') return;
+    if (RE_ALNUM.test(tok.text)) raw.add(tok.i);
+    for (const ch of tok.children) {
+      const baseDep = ch.dep.split(':')[0];
+      if (pDepth[ch.i] !== hd) continue;
+      if (SKIP_CLAUSE_DEPS.has(baseDep)) {
+        if (baseDep !== 'punct') { aborted = true; return; }
+        continue;
+      }
+      if (ch.dep === 'advmod' && SKIP_ADVMOD.has(ch.lower)) { aborted = true; return; }
+      if (ch.dep === 'amod' && ch.children.some(gc => AMOD_BLOCK_DEPS.has(gc.dep.split(':')[0]))) { aborted = true; return; }
+      if (SUBMOD_DEPS.has(ch.dep)) {
+        walk(ch);
+      } else if (ch.dep === 'conj' && MOD_COORD_POS.has(ch.pos)) {
+        for (const gc of [...tok.children, ...ch.children]) {
+          if (gc.dep === 'cc' && tok.i < gc.i && gc.i < ch.i && pDepth[gc.i] === hd) {
+            raw.add(gc.i);
+            ccIdx.add(gc.i);
           }
         }
-      } else if (allowOf && depth === 0 && language === 'es' && dep === 'nmod') {
-        const cases = child.children.filter(gc => gc.dep === 'case');
-        if (cases.some(gc => gc.lower === 'de' || gc.lower === 'del')) {
-          const sub = tightPhrase(doc, child, 'es', false, 4);
-          if (sub.size && collected.size + sub.size <= maxWords) {
-            for (const x of sub) collected.add(x);
+        walk(ch);
+      } else if (ch.dep === 'cc' || ch.dep === 'preconj') {
+        continue;
+      } else {
+        aborted = true; return;
+      }
+    }
+  }
+  walk(root);
+  if (aborted || !raw.size) return null;
+  const sorted = [...raw].sort((a, b) => a - b);
+  for (let i = 1; i < sorted.length; i++) {
+    if (ccIdx.size ? !isGapPureCoord(tokens, sorted[i - 1], sorted[i], ccIdx) : !isBridge(tokens, sorted[i - 1], sorted[i])) {
+      return null;
+    }
+  }
+  return { dep: root.dep, indices: sorted, start: sorted[0], end: sorted[sorted.length - 1] };
+}
+
+function extractTightNP(doc, head, language, pDepth, maxWords = 4, excludeDeps = null) {
+  const { tokens } = doc;
+  const hd = pDepth[head.i];
+  const core = collectAtomicCore(doc, head, pDepth, excludeDeps);
+  if (!core.length) return { indices: [], start: -1, end: -1, fullFit: false };
+  const coreSet = new Set(core);
+  let L = core[0], R = core[core.length - 1];
+  const out = new Set(core);
+
+  // Evaluative comma-separated amod stack filter (e.g. "the astute, dynamic, young Mutsuhito")
+  const commaBlocked = new Set();
+  const sideAmods = head.children
+    .filter(c => c.dep === 'amod' && pDepth[c.i] === hd && (language === 'en' ? c.i < L : c.i > R))
+    .sort((a, b) => a.i - b.i);
+  if (sideAmods.length >= 2) {
+    let hasComma = false;
+    for (let i = 1; i < sideAmods.length; i++) {
+      for (let k = sideAmods[i - 1].rightEdge + 1; k < sideAmods[i].leftEdge; k++) {
+        if (tokens[k].text === ',') { hasComma = true; break; }
+      }
+      if (hasComma) break;
+    }
+    if (hasComma) {
+      for (const a of sideAmods) commaBlocked.add(a.i);
+    }
+  }
+
+  let droppedAny = commaBlocked.size > 0;
+  const groups = [];
+  const seenRoots = new Set();
+  for (const ci of core) {
+    const ctok = tokens[ci];
+    for (const ch of ctok.children) {
+      if (coreSet.has(ch.i) || seenRoots.has(ch.i) || pDepth[ch.i] !== hd) continue;
+      if (excludeDeps && excludeDeps.has(ch.dep)) continue;
+      if (commaBlocked.has(ch.i)) continue;
+      const isEnPreNmod = language === 'en' && ch.dep === 'nmod' && ch.i < L && !ch.children.some(gc => gc.dep === 'prep');
+      const isEsPreNmod = language === 'es' && ch.dep.split(':')[0] === 'nmod' && ch.i < L && ch.children.some(gc => gc.dep === 'case' && (gc.lower === 'de' || gc.lower === 'del'));
+      const allowed = (language === 'en' ? EN_MOD_DEPS.has(ch.dep) : ES_MOD_DEPS.has(ch.dep)) || isEnPreNmod || isEsPreNmod;
+      if (!allowed) continue;
+      seenRoots.add(ch.i);
+      if (ch.dep === 'advmod' && SKIP_ADVMOD.has(ch.lower)) { droppedAny = true; continue; }
+      if (ch.dep === 'amod' && ch.children.some(gc => AMOD_BLOCK_DEPS.has(gc.dep.split(':')[0]))) { droppedAny = true; continue; }
+      const g = collectModGroup(doc, ch, pDepth, excludeDeps);
+      if (!g) { droppedAny = true; continue; }
+      groups.push(g);
+    }
+  }
+
+  const leftGroups = groups.filter(g => g.end < L).sort((a, b) => b.end - a.end);
+  const rightGroups = groups.filter(g => g.start > R).sort((a, b) => a.start - b.start);
+
+  const expandLeft = (budget, allowDetGrace) => {
+    let progress = true;
+    const used = new Set();
+    while (progress) {
+      progress = false;
+      for (let i = 0; i < leftGroups.length; i++) {
+        if (used.has(i)) continue;
+        const g = leftGroups[i];
+        if (!isBridge(tokens, g.end, L)) continue;
+        const cand = new Set(out);
+        for (const x of g.indices) cand.add(x);
+        const w = orthoWords(tokens, cand);
+        const detGrace = allowDetGrace && !droppedAny && (g.dep === 'det' || g.dep === 'case') && g.indices.length === 1 && w <= budget + 1;
+        if (w <= budget || detGrace) {
+          for (const x of g.indices) out.add(x);
+          L = g.start;
+          used.add(i);
+          progress = true;
+        } else {
+          droppedAny = true;
+        }
+      }
+    }
+    if (used.size < leftGroups.length) droppedAny = true;
+  };
+
+  const expandRight = budget => {
+    let progress = true;
+    const used = new Set();
+    while (progress) {
+      progress = false;
+      for (let i = 0; i < rightGroups.length; i++) {
+        if (used.has(i)) continue;
+        const g = rightGroups[i];
+        if (!isBridge(tokens, R, g.start)) continue;
+        const cand = new Set(out);
+        for (const x of g.indices) cand.add(x);
+        if (orthoWords(tokens, cand) <= budget) {
+          for (const x of g.indices) out.add(x);
+          R = g.end;
+          used.add(i);
+          progress = true;
+        } else {
+          droppedAny = true;
+        }
+      }
+    }
+    if (used.size < rightGroups.length) droppedAny = true;
+  };
+
+  if (language === 'en') {
+    expandLeft(maxWords, true);
+    expandRight(maxWords);
+  } else {
+    const hasImmDet = leftGroups.some(g => (g.dep === 'det' || g.dep === 'case') && isBridge(tokens, g.end, L));
+    const rightBudget = hasImmDet ? Math.max(orthoWords(tokens, out), maxWords - 1) : maxWords;
+    expandRight(rightBudget);
+    expandLeft(maxWords, true);
+  }
+
+  return { indices: [...out].sort((a, b) => a - b), start: L, end: R, fullFit: !droppedAny };
+}
+
+function collectConjChain(doc, head, pDepth, excludeDeps) {
+  const { tokens } = doc;
+  const hd = pDepth[head.i];
+  const chain = [head];
+  const visited = new Set([head.i]);
+  const queue = [head];
+  while (queue.length) {
+    const cur = queue.shift();
+    for (const ch of cur.children) {
+      if (ch.dep !== 'conj' || visited.has(ch.i) || pDepth[ch.i] !== hd) continue;
+      if (excludeDeps && excludeDeps.has(ch.dep)) continue;
+      if (!COORD_POS.has(ch.pos)) continue;
+      // Break chain if ';' or ':' sits between cur and ch
+      let blocked = false;
+      const a = Math.min(cur.i, ch.i), b = Math.max(cur.i, ch.i);
+      for (let k = a + 1; k < b; k++) {
+        if (tokens[k].text === ';' || tokens[k].text === ':') { blocked = true; break; }
+      }
+      if (blocked) continue;
+      visited.add(ch.i);
+      chain.push(ch);
+      queue.push(ch);
+    }
+  }
+  return chain.sort((a, b) => a.i - b.i);
+}
+
+function extractAtomicNP(doc, head, language, pDepth, opts = {}) {
+  const { maxBase = 4, allowOf = true, maxOfPobj = 3, maxTotalOf = 7, excludeDeps = null } = opts;
+  const { tokens } = doc;
+  const hd = pDepth[head.i];
+  const base = extractTightNP(doc, head, language, pDepth, maxBase, excludeDeps);
+  if (!base.indices.length || !allowOf) {
+    return { ...base, absorbedOf: false, baseOnly: base };
+  }
+
+  let prepTok = null, pobj = null;
+  if (language === 'en') {
+    const ofC = head.children.find(c => c.dep === 'prep' && c.lower === 'of' && pDepth[c.i] === hd && isBridge(tokens, base.end, c.i));
+    if (ofC) {
+      const pobjs = ofC.children.filter(gc => gc.dep === 'pobj' && pDepth[gc.i] === hd && !(excludeDeps && excludeDeps.has(gc.dep)));
+      if (pobjs.length === 1) { prepTok = ofC; pobj = pobjs[0]; }
+    }
+  } else {
+    for (const m of head.children) {
+      if (m.dep.split(':')[0] !== 'nmod' || m.i <= base.end || pDepth[m.i] !== hd) continue;
+      if (excludeDeps && excludeDeps.has(m.dep)) continue;
+      const c = m.children.find(gc => gc.dep === 'case' && (gc.lower === 'de' || gc.lower === 'del') && pDepth[gc.i] === hd && isBridge(tokens, base.end, gc.i));
+      if (c) { prepTok = c; pobj = m; break; }
+    }
+  }
+
+  if (prepTok && pobj && !pobj.children.some(gc => OF_CLAUSE_DEPS.has(gc.dep.split(':')[0]))) {
+    const pobjChain = collectConjChain(doc, pobj, pDepth, excludeDeps);
+    if (pobjChain.length === 1) {
+      const pSpan = extractTightNP(doc, pobj, language, pDepth, maxOfPobj, excludeDeps);
+      if (pSpan.indices.length && pSpan.fullFit && isBridge(tokens, prepTok.i, pSpan.start)) {
+        const merged = [...base.indices, prepTok.i, ...pSpan.indices].sort((a, b) => a - b);
+        if (orthoWords(tokens, merged) <= maxTotalOf) {
+          return { indices: merged, start: base.start, end: pSpan.end, fullFit: base.fullFit, absorbedOf: true, baseOnly: base };
+        }
+      }
+    } else if (pobjChain.length === 2) {
+      const hasTrailingMod = pobjChain.some(sib =>
+        sib.children.some(gc => gc.i > sib.i && (gc.dep === 'prep' || gc.dep.split(':')[0] === 'nmod' || OF_CLAUSE_DEPS.has(gc.dep.split(':')[0])))
+      );
+      if (!hasTrailingMod) {
+        const cp = extractCoordinatedNP(doc, pobj, language, pDepth, { maxBase: 2, allowOf: false, maxTotal: 4, maxItems: 2, excludeDeps });
+        if (cp.admittedAll && cp.indices.length && isBridge(tokens, prepTok.i, cp.start)) {
+          const merged = [...base.indices, prepTok.i, ...cp.indices].sort((a, b) => a - b);
+          if (orthoWords(tokens, merged) <= maxTotalOf + 1) {
+            return { indices: merged, start: base.start, end: cp.end, fullFit: base.fullFit, absorbedOf: true, baseOnly: base };
           }
-        }
-      } else if (depth === 0 && child.dep === 'conj' &&
-                 (child.pos === 'NOUN' || child.pos === 'PROPN' || child.pos === 'PRON' || child.pos === 'ADJ')) {
-        const subToks = subtreeTokens(doc, child);
-        if (subToks.some(gc => gc.text === ';' || gc.text === ':' ||
-            gc.dep.split(':')[0] === 'relcl' || gc.dep.split(':')[0] === 'acl' || gc.dep.split(':')[0] === 'advcl')) {
-          continue;
-        }
-        const sub = tightPhrase(doc, child, language, false, 3);
-        const ccs = [];
-        for (const gc of token.children) if (gc.dep === 'cc' && token.i < gc.i && gc.i < child.i) ccs.push(gc.i);
-        for (const gc of child.children) if (gc.dep === 'cc' && token.i < gc.i && gc.i < child.i) ccs.push(gc.i);
-        if (sub.size && collected.size + sub.size + ccs.length <= COMPACT_WORDS) {
-          for (const x of ccs) collected.add(x);
-          for (const x of sub) collected.add(x);
         }
       }
     }
   }
 
-  walk(head, 0);
-  return collected;
+  return { ...base, absorbedOf: false, baseOnly: base };
+}
+
+function extractCoordinatedNP(doc, head, language, pDepth, opts = {}) {
+  const { maxBase = 4, allowOf = true, maxOfPobj = 3, maxTotalOf = 7, maxTotal = 9, maxItems = 3, excludeDeps = null } = opts;
+  const { tokens } = doc;
+  const hd = pDepth[head.i];
+  const s0 = extractAtomicNP(doc, head, language, pDepth, { maxBase, allowOf, maxOfPobj, maxTotalOf, excludeDeps });
+  if (!s0.indices.length) return { indices: [], start: -1, end: -1, admittedAll: false };
+
+  const chain = collectConjChain(doc, head, pDepth, excludeDeps);
+
+  // Invariant C2: skip comma-wrapped disjunctive gloss ", or X,"
+  if (chain.length === 2) {
+    const cc = tokens.slice(chain[0].i + 1, chain[1].i).find(t => t.dep === 'cc' && pDepth[t.i] === hd);
+    if (cc && (cc.lower === 'or' || cc.lower === 'o' || cc.lower === 'u') &&
+        cc.i > 0 && tokens[cc.i - 1].text === ',' &&
+        (tokens[chain[1].rightEdge]?.text === ',' || tokens[chain[1].rightEdge + 1]?.text === ',')) {
+      return { ...s0, admittedAll: true };
+    }
+  }
+
+  if (chain.length >= 2 && chain.length <= maxItems && chain[0].i === head.i) {
+    const spans = [s0];
+    let allOk = true;
+    for (let j = 1; j < chain.length; j++) {
+      const sj = extractAtomicNP(doc, chain[j], language, pDepth, { maxBase, allowOf, maxOfPobj, maxTotalOf, excludeDeps });
+      if (!sj.indices.length) { allOk = false; break; }
+      spans.push(sj);
+    }
+    if (allOk) {
+      const ccSet = new Set();
+      let gapsOk = true;
+      for (let j = 1; j < spans.length; j++) {
+        const prevEnd = spans[j - 1].end;
+        const curStart = spans[j].start;
+        if (curStart <= prevEnd) { gapsOk = false; break; }
+        for (let k = prevEnd + 1; k < curStart; k++) {
+          if (tokens[k].dep === 'cc' && pDepth[k] === hd) ccSet.add(k);
+        }
+        if (!isGapPureCoord(tokens, prevEnd, curStart, ccSet)) { gapsOk = false; break; }
+      }
+      if (gapsOk) {
+        const merged = new Set();
+        for (const sp of spans) for (const x of sp.indices) merged.add(x);
+        for (const x of ccSet) merged.add(x);
+        let start = spans[0].start;
+        const end = spans[spans.length - 1].end;
+        // Correlative preconj immediately before s0 ("neither", "both", ES "Ni")
+        const pre = head.children.find(c =>
+          pDepth[c.i] === hd && c.i < start && isBridge(tokens, c.i, start) &&
+          (language === 'en' ? c.dep === 'preconj' : c.dep === 'cc')
+        );
+        if (pre) { merged.add(pre.i); start = pre.i; }
+        if (orthoWords(tokens, merged) <= maxTotal) {
+          return { indices: [...merged].sort((a, b) => a - b), start, end, admittedAll: true };
+        }
+      }
+    }
+  }
+
+  // Post-of misattachment rollback guard: never highlight item 1 of an unadmitted coordinated of-list
+  if (s0.absorbedOf && chain.length > 1) {
+    const nxt = tokens[s0.end + 1];
+    if (nxt) {
+      if (nxt.dep === 'cc') return { ...s0.baseOnly, admittedAll: false };
+      if (nxt.text === ',') {
+        const c1 = extractTightNP(doc, chain[1], language, pDepth, maxBase, excludeDeps);
+        if (c1.indices.length && c1.start === s0.end + 2) return { ...s0.baseOnly, admittedAll: false };
+      }
+    }
+  }
+
+  return { ...s0, admittedAll: chain.length === 1 };
 }
 
 const ES_COPULAR_EXCLUDE = new Set(['nsubj', 'nsubj:pass', 'csubj', 'cop', 'aux', 'advcl', 'obl', 'cc', 'conj', 'punct']);
-const EN_COMP_PREPS = new Set(['on', 'upon', 'to', 'in', 'into', 'of', 'for', 'from', 'with', 'about', 'at']);
+const EN_COMP_PREPS = new Set(['on', 'upon', 'to', 'in', 'into', 'of', 'for', 'from', 'with', 'about', 'at', 'as']);
 
 function extractCore(doc, mainEntries, spanFn, language = 'en') {
+  const { tokens } = doc;
+  const pDepth = computeParenDepth(tokens);
   const roleByIndex = new Map();
   const assign = (indices, role) => {
     for (const idx of indices) {
@@ -1683,17 +2034,17 @@ function extractCore(doc, mainEntries, spanFn, language = 'en') {
       const isCopular = clauseHead !== verbToken;
       for (const child of clauseHead.children) {
         if (child.dep === 'nsubj' || child.dep === 'nsubj:pass' || child.dep === 'csubj') {
-          assign(tightPhrase(doc, child, 'es'), 'subject');
+          assign(extractCoordinatedNP(doc, child, 'es', pDepth).indices, 'subject');
         }
       }
       if (isCopular) {
-        const comp = tightPhrase(doc, clauseHead, 'es', true, 7, ES_COPULAR_EXCLUDE);
-        assign([...comp].filter(idx => !roleByIndex.has(idx)), 'complement');
+        const comp = extractCoordinatedNP(doc, clauseHead, 'es', pDepth, { excludeDeps: ES_COPULAR_EXCLUDE }).indices;
+        assign(comp.filter(idx => !roleByIndex.has(idx)), 'complement');
       } else {
         let hasComp = false;
         for (const child of verbToken.children) {
           if (child.dep === 'obj' || child.dep === 'iobj') {
-            assign(tightPhrase(doc, child, 'es'), 'complement');
+            assign(extractCoordinatedNP(doc, child, 'es', pDepth).indices, 'complement');
             hasComp = true;
           }
         }
@@ -1702,12 +2053,16 @@ function extractCore(doc, mainEntries, spanFn, language = 'en') {
             if (child.dep === 'xcomp') {
               const sub = new Set([child.i]);
               for (const gc of child.children) {
-                if ((gc.dep === 'mark' || gc.dep === 'case') && gc.i < child.i) sub.add(gc.i);
-                else if (gc.dep === 'obj' || gc.dep === 'iobj') {
-                  for (const x of tightPhrase(doc, gc, 'es', true, 4)) sub.add(x);
+                if ((gc.dep === 'mark' || gc.dep === 'case' || gc.dep === 'aux:pass' || gc.dep === 'cop') && gc.i < child.i) {
+                  sub.add(gc.i);
+                } else if (gc.dep === 'obj' || gc.dep === 'iobj') {
+                  const objSpan = extractCoordinatedNP(doc, gc, 'es', pDepth, { maxBase: 3, maxTotal: 5 });
+                  if (objSpan.indices.length && isBridge(tokens, child.i, objSpan.start)) {
+                    for (const x of objSpan.indices) sub.add(x);
+                  }
                 }
               }
-              if (sub.size <= 5) assign(sub, 'complement');
+              if (orthoWords(tokens, sub) <= 6) assign(sub, 'complement');
               break;
             }
           }
@@ -1716,13 +2071,13 @@ function extractCore(doc, mainEntries, spanFn, language = 'en') {
     } else {
       for (const child of verbToken.children) {
         if (child.dep === 'nsubj' || child.dep === 'nsubjpass' || child.dep === 'csubj' || child.dep === 'expl') {
-          assign(tightPhrase(doc, child, 'en'), 'subject');
+          assign(extractCoordinatedNP(doc, child, 'en', pDepth).indices, 'subject');
         }
       }
       let hasComp = false;
       for (const child of verbToken.children) {
         if (child.dep === 'dobj' || child.dep === 'attr' || child.dep === 'acomp' || child.dep === 'oprd') {
-          assign(tightPhrase(doc, child, 'en'), 'complement');
+          assign(extractCoordinatedNP(doc, child, 'en', pDepth).indices, 'complement');
           hasComp = true;
         }
       }
@@ -1730,13 +2085,16 @@ function extractCore(doc, mainEntries, spanFn, language = 'en') {
         if (child.dep === 'xcomp' && (!hasComp || child.i > verbToken.i)) {
           const sub = new Set([child.i]);
           for (const gc of child.children) {
-            if ((gc.dep === 'aux' || gc.dep === 'mark' || gc.dep === 'prt' || gc.dep === 'neg') && gc.i <= child.i + 1) {
+            if ((gc.dep === 'aux' || gc.dep === 'auxpass' || gc.dep === 'mark' || gc.dep === 'prt' || gc.dep === 'neg') && gc.i <= child.i + 1) {
               sub.add(gc.i);
             } else if (gc.dep === 'dobj' || gc.dep === 'attr' || gc.dep === 'acomp') {
-              for (const x of tightPhrase(doc, gc, 'en', true, 4)) sub.add(x);
+              const objSpan = extractCoordinatedNP(doc, gc, 'en', pDepth, { maxBase: 4, maxTotal: 5 });
+              if (objSpan.indices.length && isBridge(tokens, child.i, objSpan.start)) {
+                for (const x of objSpan.indices) sub.add(x);
+              }
             }
           }
-          if (sub.size <= 6) { assign(sub, 'complement'); hasComp = true; }
+          if (orthoWords(tokens, sub) <= 6) { assign(sub, 'complement'); hasComp = true; }
           break;
         }
       }
@@ -1745,10 +2103,11 @@ function extractCore(doc, mainEntries, spanFn, language = 'en') {
           if (child.dep === 'prep' && child.i <= verbToken.i + 2 && EN_COMP_PREPS.has(child.lower)) {
             const pobjs = child.children.filter(gc => gc.dep === 'pobj');
             if (pobjs.length === 1) {
-              const sub = new Set([child.i]);
-              for (const x of tightPhrase(doc, pobjs[0], 'en', false, 4)) sub.add(x);
-              assign(sub, 'complement');
-              break;
+              const psp = extractCoordinatedNP(doc, pobjs[0], 'en', pDepth, { maxBase: 3, allowOf: false, maxTotal: 5, maxItems: 2 });
+              if (psp.indices.length && isBridge(tokens, child.i, psp.start)) {
+                assign([child.i, ...psp.indices], 'complement');
+                break;
+              }
             }
           }
         }
@@ -2038,7 +2397,7 @@ function analyzeEnglish(model, texts) {
         const ch = head.children;
         if (ch.some(c => c.dep === 'nsubj' || c.dep === 'nsubjpass' || c.dep === 'csubj') &&
             !ch.some(c => c.dep === 'mark')) {
-          if (head.i < head.head && tokens.slice(head.i, head.head).some(t => t.text === ';')) {
+          if (head.i < head.head && tokens.slice(head.i, head.head).some(t => t.text === ';' || t.text === ':')) {
             role = 'main';
           }
         }

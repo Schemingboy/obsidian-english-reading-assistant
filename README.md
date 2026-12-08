@@ -2,7 +2,7 @@
 
 为任意英语或西班牙语 Markdown 打开沉浸式精读视图：**原文 / 意群 / 句骨**三透镜切换、原地**拆句**、一步**标词**双链、**摘录**手札、**问题**追踪与一键**带给 AI**。分析全程离线，不修改原文；只有主动标词才写入双链，手札保存为独立 Markdown。
 
-当前版本 **1.1.0**（免 Python 纯 JS 离线句法引擎，Windows 验证通过；核心插件仅 3 文件约 222 KB，按需下载约 3.0 MB／语种离线包）。
+当前版本 **1.1.0**（免 Python 纯 JS 离线句法引擎，Windows 验证通过；核心插件仅 3 文件约 235 KB，按需下载约 3.0 MB／语种离线包）。
 
 ## 核心体验
 
@@ -61,9 +61,9 @@
 
 ## 零 Python 架构与安装（1.1.0）
 
-1.1.0 内置纯 JS 轻量 spaCy v3.8 推理引擎（`spacy-lite`，零 npm 依赖），**不再需要安装 Python 或 300 MB 运行时**。普通用户仅需安装一套约 **222 KB** 的 3 文件插件（`main.js`、`styles.css`、`manifest.json`）：
+1.1.0 内置纯 JS 轻量 spaCy v3.8 推理引擎（`spacy-lite`，零 npm 依赖），**不再需要安装 Python 或 300 MB 运行时**。普通用户仅需安装一套约 **235 KB** 的 3 文件插件（`main.js`、`styles.css`、`manifest.json`）：
 
-- **默认 · 本地离线引擎**：首次切到「意群」或「句骨」时，阅读栏顶部出现单行提示，按需下载对应语种的 FP16 紧凑分析包（英语 `en-spacy-sm-3.8.0.era.gz` **2.95 MB**，西语 `es-spacy-sm-3.8.0.era.gz` **2.98 MB**，SHA-256 校验）；下载包存放在**库外本机缓存目录**（Windows `%LOCALAPPDATA%\obsidian-jingdu\models` / macOS `~/Library/Caches/obsidian-jingdu/models`），绝不污染 Obsidian Sync 或 Syncthing。之后完全离线运行，载入约 40 ms，分析精度与 Python spaCy `en_core_web_sm`（r6）／`es_core_news_sm`（r2）100% 决策一致。网络受限时支持在设置或提示栏直接**导入本地包**或配置镜像地址。
+- **默认 · 本地离线引擎**：首次切到「意群」或「句骨」时，阅读栏顶部出现单行提示，按需下载对应语种的 FP16 紧凑分析包（英语 `en-spacy-sm-3.8.0.era.gz` **2.95 MB**，西语 `es-spacy-sm-3.8.0.era.gz` **2.98 MB**，SHA-256 校验）；下载包存放在**库外本机缓存目录**（Windows `%LOCALAPPDATA%\obsidian-jingdu\models` / macOS `~/Library/Caches/obsidian-jingdu/models`），绝不污染 Obsidian Sync 或 Syncthing。之后完全离线运行，载入约 40 ms，分析精度与 Python spaCy `en_core_web_sm`（r7）／`es_core_news_sm`（r3）100% 决策一致。网络受限时支持在设置或提示栏直接**导入本地包**或配置镜像地址。
 - **可选增强 · 云端接口**：在 Obsidian 设置 → 精读 中可切换为兼容 OpenAI Chat Completions 协议的高精度云端接口（无需下载任何语言包）；结果经确定性 UTF-16 对齐校验并按文章哈希永久缓存，API 密钥仅存本机缓存目录，不写入库内 `data.json`。
 - **旧版兼容 · 本地 Python**：仍可在设置中切回原有 `analyzer.py` + `.runtime` 本地 Python 路径。
 
@@ -104,6 +104,6 @@ python -m py_compile plugin/analyzer.py scripts/sync.py scripts/export-spacy-lit
 
 ## 已知边界
 
-- 本地分析采用 spaCy `en_core_web_sm`（r6）与 `es_core_news_sm`（r2）加分语言规则，是离线阅读脚手架，不能作为语法考试判分依据。
+- 本地分析采用 spaCy `en_core_web_sm`（r7）与 `es_core_news_sm`（r3）加分语言规则，是离线阅读脚手架，不能作为语法考试判分依据。
 - `es_core_news_sm` 3.8.0 在 `check-spanish.py` 的 30 句独立样本中仍保留 4 处已知小模型漏标（`cantas`、`llamé`、`Cultivan`、`Vienes`），默认严格测试会报告，显式 `--allow-known-model-errors` 仅放行此 4 处。
 - 标记 `sensitive: true` 或 `scope: skip/meta` 的笔记禁止读取正文；数学公式、代码块和嵌入内容不参与分析与标词。

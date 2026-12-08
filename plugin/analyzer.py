@@ -4,8 +4,8 @@ import sys
 import unicodedata
 from spacy.language import Language
 
-VERSION = "spacy-en-sm-3.8.0-r6"
-VERSIONS = {"en": VERSION, "es": "spacy-es-sm-3.8.0-r2"}
+VERSION = "spacy-en-sm-3.8.0-r7"
+VERSIONS = {"en": VERSION, "es": "spacy-es-sm-3.8.0-r3"}
 MODELS = {"en": "en_core_web_sm", "es": "es_core_news_sm"}
 COMPACT_WORDS = 8
 MIN_MODIFIER_WORDS = 3
@@ -210,65 +210,429 @@ def _merge_token_runs(doc, role_by_index, span_fn):
     return spans
 
 
-def _tight_phrase(head, language="en", allow_of=True, max_words=7, exclude_deps=()):
-    """Collect the compact core of a noun/adjective phrase, excluding nested clauses and long modifiers."""
-    collected = set()
-    tight_deps = (
-        {"det", "amod", "nummod", "flat", "fixed", "compound", "case", "neg"}
-        if language == "es"
-        else {"det", "poss", "compound", "amod", "nummod", "quantmod", "case", "neg", "predet", "flat", "fixed", "advmod"}
-    )
+_BRIDGE_PUNCT = {"-", "\u2013", "'", "\u2019"}
+_CORE_DEPS = {"compound", "flat", "fixed", "neg"}
+_SKIP_ADVMOD = {"when", "where", "why", "how", "however", "therefore", "thus", "then", "still", "already", "often", "never", "always"}
+_SKIP_CLAUSE_DEPS = {"relcl", "acl", "advcl", "ccomp", "appos", "parataxis", "punct"}
+_AMOD_BLOCK_DEPS = {"obl", "prep", "advcl", "relcl", "acl", "obj", "dobj", "iobj"}
+_OF_CLAUSE_DEPS = {"relcl", "acl", "advcl", "ccomp", "appos"}
+_COORD_POS = {"NOUN", "PROPN", "PRON", "ADJ", "NUM"}
+_MOD_COORD_POS = {"ADJ", "NOUN", "PROPN", "VERB", "NUM"}
+_EN_MOD_DEPS = {"det", "predet", "poss", "amod", "nummod", "quantmod", "advmod"}
+_ES_MOD_DEPS = {"det", "amod", "nummod", "advmod", "case"}
+_SUBMOD_DEPS = {"compound", "flat", "fixed", "det", "poss", "amod", "nummod", "quantmod", "advmod", "neg", "case"}
+_EN_COMP_PREPS = {"on", "upon", "to", "in", "into", "of", "for", "from", "with", "about", "at", "as"}
+_ES_COPULAR_EXCLUDE = {"nsubj", "nsubj:pass", "csubj", "cop", "aux", "advcl", "obl", "cc", "conj", "punct"}
 
-    def walk(token, depth=0):
-        if token.i in collected or len(collected) >= max_words:
+
+def _has_alnum(text):
+    return any(ch.isalnum() for ch in text)
+
+
+def _compute_paren_depth(doc):
+    depth = [0] * len(doc)
+    d = 0
+    for i, tok in enumerate(doc):
+        if tok.text in ("(", "["):
+            d += 1
+            depth[i] = d
+        elif tok.text in (")", "]"):
+            depth[i] = d
+            d = max(0, d - 1)
+        else:
+            depth[i] = d
+    return depth
+
+
+def _is_bridge(doc, a, b):
+    for k in range(a + 1, b):
+        t = doc[k]
+        if not (t.is_space or (t.is_punct and t.text in _BRIDGE_PUNCT)):
+            return False
+    return True
+
+
+def _is_gap_pure_coord(doc, a, b, cc_set):
+    for k in range(a + 1, b):
+        t = doc[k]
+        if t.is_space or t.text == "," or (t.is_punct and t.text in _BRIDGE_PUNCT) or (cc_set and k in cc_set):
+            continue
+        return False
+    return True
+
+
+def _ortho_words(doc, indices):
+    count = 0
+    prev = -1
+    for idx in sorted(indices):
+        tok = doc[idx]
+        if not _has_alnum(tok.text):
+            continue
+        if tok.dep_ == "case" and tok.text in ("'s", "\u2019s", "'", "\u2019"):
+            continue
+        if prev >= 0 and idx == prev + 2 and doc[prev + 1].text in ("-", "\u2013"):
+            prev = idx
+            continue
+        count += 1
+        prev = idx
+    return count
+
+
+def _collect_atomic_core(doc, head, p_depth, exclude_deps):
+    hd = p_depth[head.i]
+    raw = set()
+    visited = set()
+
+    def walk(tok):
+        if tok.i in visited:
             return
-        if token.dep_ in exclude_deps or token.pos_ in ("SYM", "PUNCT", "SPACE"):
+        visited.add(tok.i)
+        if (exclude_deps and tok.dep_ in exclude_deps) or tok.pos_ in ("SYM", "PUNCT", "SPACE") or p_depth[tok.i] != hd:
             return
-        if any(ch.isalnum() for ch in token.text):
-            collected.add(token.i)
-        for child in token.children:
-            dep = child.dep_.split(":")[0]
-            if child.dep_ in exclude_deps or dep in ("relcl", "acl", "advcl", "ccomp", "appos", "parataxis", "punct"):
+        if _has_alnum(tok.text):
+            raw.add(tok.i)
+        for ch in tok.children:
+            if p_depth[ch.i] != hd or (exclude_deps and ch.dep_ in exclude_deps):
                 continue
-            if child.dep_ in tight_deps:
-                if child.dep_ == "advmod" and child.lower_ in ("when", "where", "why", "how", "however", "therefore", "thus", "then", "still", "already", "often", "never", "always"):
-                    continue
-                if child.dep_ == "amod" and any(gc.dep_.split(":")[0] in ("obl", "prep", "advcl", "relcl", "acl") for gc in child.children):
-                    continue
-                walk(child, depth + 1)
-            elif allow_of and depth == 0 and language == "en" and child.dep_ == "prep" and child.lower_ == "of":
-                pobjs = [gc for gc in child.children if gc.dep_ == "pobj"]
-                if len(pobjs) == 1:
-                    sub = _tight_phrase(pobjs[0], language="en", allow_of=False, max_words=3)
-                    if sub and len(collected) + len(sub) + 1 <= max_words:
-                        collected.add(child.i)
-                        collected.update(sub)
-            elif allow_of and depth == 0 and language == "es" and dep == "nmod":
-                cases = [gc for gc in child.children if gc.dep_ == "case"]
-                if any(gc.lower_ in ("de", "del") for gc in cases):
-                    sub = _tight_phrase(child, language="es", allow_of=False, max_words=4)
-                    if sub and len(collected) + len(sub) <= max_words:
-                        collected.update(sub)
-            elif depth == 0 and child.dep_ == "conj" and child.pos_ in ("NOUN", "PROPN", "PRON", "ADJ"):
-                if any(gc.text in (";", ":") or gc.dep_.split(":")[0] in ("relcl", "acl", "advcl") for gc in child.subtree):
-                    continue
-                sub = _tight_phrase(child, language=language, allow_of=False, max_words=3)
-                ccs = [gc.i for gc in token.children if gc.dep_ == "cc" and token.i < gc.i < child.i] + [gc.i for gc in child.children if gc.dep_ == "cc" and token.i < gc.i < child.i]
-                if sub and len(collected) + len(sub) + len(ccs) <= COMPACT_WORDS:
-                    collected.update(ccs)
-                    collected.update(sub)
+            if ch.dep_ in _CORE_DEPS:
+                walk(ch)
+            elif ch.dep_ == "case" and ch.text in ("'s", "\u2019s", "'", "\u2019"):
+                if _has_alnum(ch.text):
+                    raw.add(ch.i)
 
     walk(head)
-    return collected
+    if not raw:
+        return []
+    ordered = sorted(raw)
+    anchor_pos = ordered.index(head.i) if head.i in ordered else 0
+    lo = hi = anchor_pos
+    while lo > 0 and _is_bridge(doc, ordered[lo - 1], ordered[lo]):
+        lo -= 1
+    while hi + 1 < len(ordered) and _is_bridge(doc, ordered[hi], ordered[hi + 1]):
+        hi += 1
+    return ordered[lo:hi + 1]
+
+
+def _collect_mod_group(doc, root, p_depth, exclude_deps):
+    hd = p_depth[root.i]
+    raw = set()
+    cc_idx = set()
+    visited = set()
+    aborted = False
+
+    def walk(tok):
+        nonlocal aborted
+        if aborted or tok.i in visited:
+            return
+        visited.add(tok.i)
+        if (exclude_deps and tok.dep_ in exclude_deps) or p_depth[tok.i] != hd:
+            aborted = True
+            return
+        if tok.pos_ in ("SYM", "PUNCT", "SPACE"):
+            return
+        if _has_alnum(tok.text):
+            raw.add(tok.i)
+        for ch in tok.children:
+            base_dep = ch.dep_.split(":")[0]
+            if p_depth[ch.i] != hd:
+                continue
+            if base_dep in _SKIP_CLAUSE_DEPS:
+                if base_dep != "punct":
+                    aborted = True
+                    return
+                continue
+            if ch.dep_ == "advmod" and ch.lower_ in _SKIP_ADVMOD:
+                aborted = True
+                return
+            if ch.dep_ == "amod" and any(gc.dep_.split(":")[0] in _AMOD_BLOCK_DEPS for gc in ch.children):
+                aborted = True
+                return
+            if ch.dep_ in _SUBMOD_DEPS:
+                walk(ch)
+            elif ch.dep_ == "conj" and ch.pos_ in _MOD_COORD_POS:
+                for gc in list(tok.children) + list(ch.children):
+                    if gc.dep_ == "cc" and tok.i < gc.i < ch.i and p_depth[gc.i] == hd:
+                        raw.add(gc.i)
+                        cc_idx.add(gc.i)
+                walk(ch)
+            elif ch.dep_ in ("cc", "preconj"):
+                continue
+            else:
+                aborted = True
+                return
+
+    walk(root)
+    if aborted or not raw:
+        return None
+    ordered = sorted(raw)
+    for i in range(1, len(ordered)):
+        ok = _is_gap_pure_coord(doc, ordered[i - 1], ordered[i], cc_idx) if cc_idx else _is_bridge(doc, ordered[i - 1], ordered[i])
+        if not ok:
+            return None
+    return {"dep": root.dep_, "indices": ordered, "start": ordered[0], "end": ordered[-1]}
+
+
+def _extract_tight_np(doc, head, language, p_depth, max_words=4, exclude_deps=None):
+    hd = p_depth[head.i]
+    core = _collect_atomic_core(doc, head, p_depth, exclude_deps)
+    if not core:
+        return {"indices": [], "start": -1, "end": -1, "full_fit": False}
+    core_set = set(core)
+    left_i, right_i = core[0], core[-1]
+    out = set(core)
+
+    comma_blocked = set()
+    side_amods = sorted(
+        [c for c in head.children if c.dep_ == "amod" and p_depth[c.i] == hd and (c.i < left_i if language == "en" else c.i > right_i)],
+        key=lambda t: t.i,
+    )
+    if len(side_amods) >= 2:
+        has_comma = False
+        for i in range(1, len(side_amods)):
+            for k in range(side_amods[i - 1].right_edge.i + 1, side_amods[i].left_edge.i):
+                if doc[k].text == ",":
+                    has_comma = True
+                    break
+            if has_comma:
+                break
+        if has_comma:
+            comma_blocked.update(a.i for a in side_amods)
+
+    dropped_any = bool(comma_blocked)
+    groups = []
+    seen_roots = set()
+    for ci in core:
+        for ch in doc[ci].children:
+            if ch.i in core_set or ch.i in seen_roots or p_depth[ch.i] != hd:
+                continue
+            if exclude_deps and ch.dep_ in exclude_deps:
+                continue
+            if ch.i in comma_blocked:
+                continue
+            is_en_pre_nmod = language == "en" and ch.dep_ == "nmod" and ch.i < left_i and not any(gc.dep_ == "prep" for gc in ch.children)
+            is_es_pre_nmod = language == "es" and ch.dep_.split(":")[0] == "nmod" and ch.i < left_i and any(gc.dep_ == "case" and gc.lower_ in ("de", "del") for gc in ch.children)
+            allowed = (ch.dep_ in (_EN_MOD_DEPS if language == "en" else _ES_MOD_DEPS)) or is_en_pre_nmod or is_es_pre_nmod
+            if not allowed:
+                continue
+            seen_roots.add(ch.i)
+            if ch.dep_ == "advmod" and ch.lower_ in _SKIP_ADVMOD:
+                dropped_any = True
+                continue
+            if ch.dep_ == "amod" and any(gc.dep_.split(":")[0] in _AMOD_BLOCK_DEPS for gc in ch.children):
+                dropped_any = True
+                continue
+            g = _collect_mod_group(doc, ch, p_depth, exclude_deps)
+            if not g:
+                dropped_any = True
+                continue
+            groups.append(g)
+
+    left_groups = sorted([g for g in groups if g["end"] < left_i], key=lambda g: -g["end"])
+    right_groups = sorted([g for g in groups if g["start"] > right_i], key=lambda g: g["start"])
+
+    def expand_left(budget, allow_det_grace):
+        nonlocal left_i, dropped_any
+        progress = True
+        used = set()
+        while progress:
+            progress = False
+            for i, g in enumerate(left_groups):
+                if i in used or not _is_bridge(doc, g["end"], left_i):
+                    continue
+                cand = out | set(g["indices"])
+                w = _ortho_words(doc, cand)
+                det_grace = allow_det_grace and (not dropped_any) and g["dep"] in ("det", "case") and len(g["indices"]) == 1 and w <= budget + 1
+                if w <= budget or det_grace:
+                    out.update(g["indices"])
+                    left_i = g["start"]
+                    used.add(i)
+                    progress = True
+                else:
+                    dropped_any = True
+        if len(used) < len(left_groups):
+            dropped_any = True
+
+    def expand_right(budget):
+        nonlocal right_i, dropped_any
+        progress = True
+        used = set()
+        while progress:
+            progress = False
+            for i, g in enumerate(right_groups):
+                if i in used or not _is_bridge(doc, right_i, g["start"]):
+                    continue
+                cand = out | set(g["indices"])
+                if _ortho_words(doc, cand) <= budget:
+                    out.update(g["indices"])
+                    right_i = g["end"]
+                    used.add(i)
+                    progress = True
+                else:
+                    dropped_any = True
+        if len(used) < len(right_groups):
+            dropped_any = True
+
+    if language == "en":
+        expand_left(max_words, True)
+        expand_right(max_words)
+    else:
+        has_imm_det = any(g["dep"] in ("det", "case") and _is_bridge(doc, g["end"], left_i) for g in left_groups)
+        right_budget = max(_ortho_words(doc, out), max_words - 1) if has_imm_det else max_words
+        expand_right(right_budget)
+        expand_left(max_words, True)
+
+    return {"indices": sorted(out), "start": left_i, "end": right_i, "full_fit": not dropped_any}
+
+
+def _collect_conj_chain(doc, head, p_depth, exclude_deps):
+    hd = p_depth[head.i]
+    chain = [head]
+    visited = {head.i}
+    queue = [head]
+    while queue:
+        cur = queue.pop(0)
+        for ch in cur.children:
+            if ch.dep_ != "conj" or ch.i in visited or p_depth[ch.i] != hd:
+                continue
+            if exclude_deps and ch.dep_ in exclude_deps:
+                continue
+            if ch.pos_ not in _COORD_POS:
+                continue
+            a, b = min(cur.i, ch.i), max(cur.i, ch.i)
+            if any(doc[k].text in (";", ":") for k in range(a + 1, b)):
+                continue
+            visited.add(ch.i)
+            chain.append(ch)
+            queue.append(ch)
+    return sorted(chain, key=lambda t: t.i)
+
+
+def _extract_atomic_np(doc, head, language, p_depth, max_base=4, allow_of=True, max_of_pobj=3, max_total_of=7, exclude_deps=None):
+    hd = p_depth[head.i]
+    base = _extract_tight_np(doc, head, language, p_depth, max_base, exclude_deps)
+    if not base["indices"] or not allow_of:
+        return {**base, "absorbed_of": False, "base_only": base}
+
+    prep_tok = pobj = None
+    if language == "en":
+        for c in head.children:
+            if c.dep_ == "prep" and c.lower_ == "of" and p_depth[c.i] == hd and _is_bridge(doc, base["end"], c.i):
+                pobjs = [gc for gc in c.children if gc.dep_ == "pobj" and p_depth[gc.i] == hd and not (exclude_deps and gc.dep_ in exclude_deps)]
+                if len(pobjs) == 1:
+                    prep_tok, pobj = c, pobjs[0]
+                break
+    else:
+        for m in head.children:
+            if m.dep_.split(":")[0] != "nmod" or m.i <= base["end"] or p_depth[m.i] != hd:
+                continue
+            if exclude_deps and m.dep_ in exclude_deps:
+                continue
+            for gc in m.children:
+                if gc.dep_ == "case" and gc.lower_ in ("de", "del") and p_depth[gc.i] == hd and _is_bridge(doc, base["end"], gc.i):
+                    prep_tok, pobj = gc, m
+                    break
+            if prep_tok is not None:
+                break
+
+    if prep_tok is not None and pobj is not None and not any(gc.dep_.split(":")[0] in _OF_CLAUSE_DEPS for gc in pobj.children):
+        pobj_chain = _collect_conj_chain(doc, pobj, p_depth, exclude_deps)
+        if len(pobj_chain) == 1:
+            p_span = _extract_tight_np(doc, pobj, language, p_depth, max_of_pobj, exclude_deps)
+            if p_span["indices"] and p_span["full_fit"] and _is_bridge(doc, prep_tok.i, p_span["start"]):
+                merged = sorted(base["indices"] + [prep_tok.i] + p_span["indices"])
+                if _ortho_words(doc, merged) <= max_total_of:
+                    return {"indices": merged, "start": base["start"], "end": p_span["end"], "full_fit": base["full_fit"], "absorbed_of": True, "base_only": base}
+        elif len(pobj_chain) == 2:
+            has_trailing = any(
+                any(gc.i > sib.i and (gc.dep_ == "prep" or gc.dep_.split(":")[0] == "nmod" or gc.dep_.split(":")[0] in _OF_CLAUSE_DEPS) for gc in sib.children)
+                for sib in pobj_chain
+            )
+            if not has_trailing:
+                cp = _extract_coordinated_np(doc, pobj, language, p_depth, max_base=2, allow_of=False, max_total=4, max_items=2, exclude_deps=exclude_deps)
+                if cp["admitted_all"] and cp["indices"] and _is_bridge(doc, prep_tok.i, cp["start"]):
+                    merged = sorted(base["indices"] + [prep_tok.i] + cp["indices"])
+                    if _ortho_words(doc, merged) <= max_total_of + 1:
+                        return {"indices": merged, "start": base["start"], "end": cp["end"], "full_fit": base["full_fit"], "absorbed_of": True, "base_only": base}
+
+    return {**base, "absorbed_of": False, "base_only": base}
+
+
+def _extract_coordinated_np(doc, head, language, p_depth, max_base=4, allow_of=True, max_of_pobj=3, max_total_of=7, max_total=9, max_items=3, exclude_deps=None):
+    hd = p_depth[head.i]
+    s0 = _extract_atomic_np(doc, head, language, p_depth, max_base, allow_of, max_of_pobj, max_total_of, exclude_deps)
+    if not s0["indices"]:
+        return {"indices": [], "start": -1, "end": -1, "admitted_all": False}
+
+    chain = _collect_conj_chain(doc, head, p_depth, exclude_deps)
+
+    # Invariant C2: skip comma-wrapped disjunctive gloss ", or X,"
+    if len(chain) == 2:
+        cc = next((t for t in doc[chain[0].i + 1:chain[1].i] if t.dep_ == "cc" and p_depth[t.i] == hd), None)
+        if cc is not None and cc.lower_ in ("or", "o", "u") and cc.i > 0 and doc[cc.i - 1].text == ",":
+            re_i = chain[1].right_edge.i
+            if doc[re_i].text == "," or (re_i + 1 < len(doc) and doc[re_i + 1].text == ","):
+                return {**s0, "admitted_all": True}
+
+    if 2 <= len(chain) <= max_items and chain[0].i == head.i:
+        spans = [s0]
+        all_ok = True
+        for sib in chain[1:]:
+            sj = _extract_atomic_np(doc, sib, language, p_depth, max_base, allow_of, max_of_pobj, max_total_of, exclude_deps)
+            if not sj["indices"]:
+                all_ok = False
+                break
+            spans.append(sj)
+        if all_ok:
+            cc_set = set()
+            gaps_ok = True
+            for j in range(1, len(spans)):
+                prev_end = spans[j - 1]["end"]
+                cur_start = spans[j]["start"]
+                if cur_start <= prev_end:
+                    gaps_ok = False
+                    break
+                for k in range(prev_end + 1, cur_start):
+                    if doc[k].dep_ == "cc" and p_depth[k] == hd:
+                        cc_set.add(k)
+                if not _is_gap_pure_coord(doc, prev_end, cur_start, cc_set):
+                    gaps_ok = False
+                    break
+            if gaps_ok:
+                merged = set(cc_set)
+                for sp in spans:
+                    merged.update(sp["indices"])
+                start = spans[0]["start"]
+                end = spans[-1]["end"]
+                pre = next((
+                    c for c in head.children
+                    if p_depth[c.i] == hd and c.i < start and _is_bridge(doc, c.i, start)
+                    and (c.dep_ == "preconj" if language == "en" else c.dep_ == "cc")
+                ), None)
+                if pre is not None:
+                    merged.add(pre.i)
+                    start = pre.i
+                if _ortho_words(doc, merged) <= max_total:
+                    return {"indices": sorted(merged), "start": start, "end": end, "admitted_all": True}
+
+    if s0["absorbed_of"] and len(chain) > 1 and s0["end"] + 1 < len(doc):
+        nxt = doc[s0["end"] + 1]
+        if nxt.dep_ == "cc":
+            return {**s0["base_only"], "admitted_all": False}
+        if nxt.text == ",":
+            c1 = _extract_tight_np(doc, chain[1], language, p_depth, max_base, exclude_deps)
+            if c1["indices"] and c1["start"] == s0["end"] + 2:
+                return {**s0["base_only"], "admitted_all": False}
+
+    return {**s0, "admitted_all": len(chain) == 1}
 
 
 def extract_core(doc, main_entries, span_fn, language="en"):
     """Extract main-clause Spine spans: subject, predicate, and core complement."""
+    p_depth = _compute_paren_depth(doc)
     role_by_index = {}
 
     def assign(indices, role):
         for idx in indices:
-            # Predicate takes priority over subject/complement; never overwrite predicate.
             if role == "predicate" or idx not in role_by_index:
                 role_by_index[idx] = role
 
@@ -276,66 +640,64 @@ def extract_core(doc, main_entries, span_fn, language="en"):
         assign([t.i for t in chain], "predicate")
         if language == "es":
             is_copular = clause_head != verb_token
-            subj_owner = clause_head
-            for child in subj_owner.children:
+            for child in clause_head.children:
                 if child.dep_ in ("nsubj", "nsubj:pass", "csubj"):
-                    assign(_tight_phrase(child, language="es"), "subject")
+                    assign(_extract_coordinated_np(doc, child, "es", p_depth)["indices"], "subject")
             if is_copular:
-                comp = _tight_phrase(
-                    clause_head,
-                    language="es",
-                    exclude_deps=("nsubj", "nsubj:pass", "csubj", "cop", "aux", "advcl", "obl", "cc", "conj", "punct"),
-                )
+                comp = _extract_coordinated_np(doc, clause_head, "es", p_depth, exclude_deps=_ES_COPULAR_EXCLUDE)["indices"]
                 assign([idx for idx in comp if idx not in role_by_index], "complement")
             else:
                 has_comp = False
                 for child in verb_token.children:
                     if child.dep_ in ("obj", "iobj"):
-                        assign(_tight_phrase(child, language="es"), "complement")
+                        assign(_extract_coordinated_np(doc, child, "es", p_depth)["indices"], "complement")
                         has_comp = True
                 if not has_comp:
                     for child in verb_token.children:
                         if child.dep_ == "xcomp":
                             sub = {child.i}
                             for gc in child.children:
-                                if gc.dep_ in ("mark", "case") and gc.i < child.i:
+                                if gc.dep_ in ("mark", "case", "aux:pass", "cop") and gc.i < child.i:
                                     sub.add(gc.i)
                                 elif gc.dep_ in ("obj", "iobj"):
-                                    sub.update(_tight_phrase(gc, language="es", max_words=4))
-                            if len(sub) <= 5:
+                                    obj_span = _extract_coordinated_np(doc, gc, "es", p_depth, max_base=3, max_total=5)
+                                    if obj_span["indices"] and _is_bridge(doc, child.i, obj_span["start"]):
+                                        sub.update(obj_span["indices"])
+                            if _ortho_words(doc, sub) <= 6:
                                 assign(sub, "complement")
                             break
         else:
             for child in verb_token.children:
                 if child.dep_ in ("nsubj", "nsubjpass", "csubj", "expl"):
-                    assign(_tight_phrase(child, language="en"), "subject")
+                    assign(_extract_coordinated_np(doc, child, "en", p_depth)["indices"], "subject")
             has_comp = False
             for child in verb_token.children:
                 if child.dep_ in ("dobj", "attr", "acomp", "oprd"):
-                    assign(_tight_phrase(child, language="en"), "complement")
+                    assign(_extract_coordinated_np(doc, child, "en", p_depth)["indices"], "complement")
                     has_comp = True
             for child in verb_token.children:
                 if child.dep_ == "xcomp" and (not has_comp or child.i > verb_token.i):
                     sub = {child.i}
                     for gc in child.children:
-                        if gc.dep_ in ("aux", "mark", "prt", "neg") and gc.i <= child.i + 1:
+                        if gc.dep_ in ("aux", "auxpass", "mark", "prt", "neg") and gc.i <= child.i + 1:
                             sub.add(gc.i)
                         elif gc.dep_ in ("dobj", "attr", "acomp"):
-                            sub.update(_tight_phrase(gc, language="en", max_words=4))
-                    if len(sub) <= 6:
+                            obj_span = _extract_coordinated_np(doc, gc, "en", p_depth, max_base=4, max_total=5)
+                            if obj_span["indices"] and _is_bridge(doc, child.i, obj_span["start"]):
+                                sub.update(obj_span["indices"])
+                    if _ortho_words(doc, sub) <= 6:
                         assign(sub, "complement")
                         has_comp = True
                     break
             if not has_comp:
                 for child in verb_token.children:
-                    if child.dep_ == "prep" and child.i <= verb_token.i + 2 and child.lower_ in (
-                        "on", "upon", "to", "in", "into", "of", "for", "from", "with", "about", "at",
-                    ):
+                    if child.dep_ == "prep" and child.i <= verb_token.i + 2 and child.lower_ in _EN_COMP_PREPS:
                         pobjs = [gc for gc in child.children if gc.dep_ == "pobj"]
                         if len(pobjs) == 1:
-                            sub = {child.i} | _tight_phrase(pobjs[0], language="en", allow_of=False, max_words=4)
-                            assign(sub, "complement")
-                            break
+                            psp = _extract_coordinated_np(doc, pobjs[0], "en", p_depth, max_base=3, allow_of=False, max_total=5, max_items=2)
+                            if psp["indices"] and _is_bridge(doc, child.i, psp["start"]):
+                                assign([child.i] + psp["indices"], "complement")
+                                break
 
     return _merge_token_runs(doc, role_by_index, span_fn)
 
@@ -584,7 +946,7 @@ def analyze(nlp, texts, language="en"):
             if finite and head.dep_ == "ccomp" and head.left_edge.i == head.sent.start:
                 children = list(head.children)
                 if any(c.dep_ in ("nsubj", "nsubjpass", "csubj") for c in children) and not any(c.dep_ == "mark" for c in children):
-                    if head.i < head.head.i and any(t.text == ";" for t in doc[head.i:head.head.i]):
+                    if head.i < head.head.i and any(t.text in (";", ":") for t in doc[head.i:head.head.i]):
                         role = "main"
             role = recovered.get(token.i, role)
             explanation = " ".join(t.text for t in chain)

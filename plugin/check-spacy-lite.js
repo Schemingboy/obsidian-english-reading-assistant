@@ -64,7 +64,7 @@ async function checkEnglish() {
 
   const t1 = performance.now();
   const res = spacyLite.analyze(model, samples.map(s => s[0]));
-  assert.strictEqual(res.version, 'spacy-en-sm-3.8.0-r6');
+  assert.strictEqual(res.version, 'spacy-en-sm-3.8.0-r7');
   assert.strictEqual(res.language, 'en');
   for (let i = 0; i < samples.length; i++) {
     const [text, expected] = samples[i];
@@ -154,7 +154,13 @@ async function checkEnglish() {
     ['A plan that looks simple may fail when the conditions change.', [['subject', 'A plan'], ['predicate', 'may fail']], [['relative', 'that'], ['time', 'when']]],
     ['Although the villagers cultivated several kinds of crops in the fertile valley, they depended on trade with distant towns during the winter.', [['subject', 'they'], ['predicate', 'depended'], ['complement', 'on trade']], [['contrast', 'Although']]],
     ['The bridge had been damaged by heavy rain, yet she decided to take the longer path.', [['subject', 'The bridge'], ['predicate', 'had been damaged'], ['subject', 'she'], ['predicate', 'decided'], ['complement', 'to take the longer path']], [['contrast', 'yet']]],
-    ['Farmers grew wheat, barley and peas.', [['subject', 'Farmers'], ['predicate', 'grew'], ['complement', 'wheat, barley and peas']], []]
+    ['Farmers grew wheat, barley and peas.', [['subject', 'Farmers'], ['predicate', 'grew'], ['complement', 'wheat, barley and peas']], []],
+    ['The growth of a wealthy coastal merchant class and a large urban artisan class (or guild workers) quickly reshaped local trade networks.', [['subject', 'The growth'], ['predicate', 'reshaped'], ['complement', 'local trade networks']], []],
+    ['The council, or assembly of elders, was a small body of about three hundred citizens who met each spring.', [['subject', 'The council'], ['predicate', 'was'], ['complement', 'a small body']], [['relative', 'who']]],
+    ['The new governor was the calm, decisive, young Elena Navarro, who reformed the tax code.', [['subject', 'The new governor'], ['predicate', 'was'], ['complement', 'Elena Navarro']], [['relative', 'who']]],
+    ['Although the captain stayed near the coast, he had neither the ships nor the supplies to cross the strait.', [['subject', 'he'], ['predicate', 'had'], ['complement', 'neither the ships nor the supplies']], [['contrast', 'Although']]],
+    ['If the walls collapsed during the storm, they had to be rebuilt at the owner\u2019s expense.', [['subject', 'they'], ['predicate', 'had'], ['complement', 'to be rebuilt']], [['condition', 'If']]],
+    ['Since his chief role was mediation, he was also viewed as the voice of the city.', [['subject', 'he'], ['predicate', 'was'], ['predicate', 'viewed'], ['complement', 'as the voice']], [['cause', 'Since']]]
   ];
   const spineRes = spacyLite.analyze(model, spineSamples.map(s => s[0]));
   for (let i = 0; i < spineSamples.length; i++) {
@@ -236,7 +242,7 @@ async function checkSpanish() {
   const t1 = performance.now();
   const res = spacyLite.analyze(model, CASES.map(x => x.text));
   const runMs = Math.round(performance.now() - t1);
-  assert.strictEqual(res.version, 'spacy-es-sm-3.8.0-r2');
+  assert.strictEqual(res.version, 'spacy-es-sm-3.8.0-r3');
   assert.strictEqual(res.language, 'es');
 
   let passed = 0, knownMisses = 0;
@@ -298,6 +304,20 @@ async function checkSpanish() {
     assert.deepStrictEqual(blk.core.map(x => [x.role, x.text]), expCore, `ES spine core ${name}`);
     assert.deepStrictEqual(blk.signals.map(x => [x.kind, x.text]), expSig, `ES spine signals ${name}`);
   }
+  const esS5 = spacyLite.analyze(model, [
+    'El surgimiento de una pr\u00f3spera clase media urbana y una enorme clase obrera industrial (o proletariado) transform\u00f3 profundamente las relaciones sociales tradicionales.',
+    'Ni los soldados ni los ciudadanos ten\u00edan los recursos necesarios para resistir el invierno.'
+  ]).blocks;
+  assert.deepStrictEqual(esS5[0].core.map(x => [x.role, x.text]), [
+    ['subject', 'El surgimiento'],
+    ['predicate', 'transform\u00f3'],
+    ['complement', 'las relaciones sociales tradicionales']
+  ]);
+  assert.deepStrictEqual(esS5[1].core.map(x => [x.role, x.text]), [
+    ['subject', 'Ni los soldados ni los ciudadanos'],
+    ['predicate', 'ten\u00edan'],
+    ['complement', 'los recursos necesarios']
+  ]);
 
   console.log(JSON.stringify({
     suite: 'es-spacy-lite',

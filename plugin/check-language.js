@@ -5,7 +5,7 @@ const sandbox = { module: { exports: {} }, process, Buffer, setTimeout, clearTim
 } : require(name) };
 vm.runInNewContext(fs.readFileSync(__dirname + '/main.js', 'utf8'), sandbox);
 const { Reader, analysisKey, wordPart, valid, hash, vocabTarget, linkCandidates, applyLinkPatch } = sandbox.module.exports.checks;
-const versions = { en: 'spacy-en-sm-3.8.0-r6', es: 'spacy-es-sm-3.8.0-r2' };
+const versions = { en: 'spacy-en-sm-3.8.0-r7', es: 'spacy-es-sm-3.8.0-r3' };
 const result = (text, language) => ({ language, version: versions[language], blocks: [{ groups: [{ start: 0, end: text.length, text }], sentences: [{ start: 0, end: text.length, text }], predicates: [], core: [], signals: [] }] });
 let passed = 0;
 function check(name, action) { action(); passed++; console.log(`PASS: ${name}`); }

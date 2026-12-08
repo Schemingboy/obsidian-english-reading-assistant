@@ -119,6 +119,37 @@ spine_samples = [
         [('subject', 'Farmers'), ('predicate', 'grew'), ('complement', 'wheat, barley and peas')],
         [],
     ),
+    # Systemic S5 Spine contracts (zero mid-phrase holes, atomic of, polarity, gloss, passive xcomp/as)
+    (
+        'The growth of a wealthy coastal merchant class and a large urban artisan class (or guild workers) quickly reshaped local trade networks.',
+        [('subject', 'The growth'), ('predicate', 'reshaped'), ('complement', 'local trade networks')],
+        [],
+    ),
+    (
+        'The council, or assembly of elders, was a small body of about three hundred citizens who met each spring.',
+        [('subject', 'The council'), ('predicate', 'was'), ('complement', 'a small body')],
+        [('relative', 'who')],
+    ),
+    (
+        'The new governor was the calm, decisive, young Elena Navarro, who reformed the tax code.',
+        [('subject', 'The new governor'), ('predicate', 'was'), ('complement', 'Elena Navarro')],
+        [('relative', 'who')],
+    ),
+    (
+        'Although the captain stayed near the coast, he had neither the ships nor the supplies to cross the strait.',
+        [('subject', 'he'), ('predicate', 'had'), ('complement', 'neither the ships nor the supplies')],
+        [('contrast', 'Although')],
+    ),
+    (
+        'If the walls collapsed during the storm, they had to be rebuilt at the owner’s expense.',
+        [('subject', 'they'), ('predicate', 'had'), ('complement', 'to be rebuilt')],
+        [('condition', 'If')],
+    ),
+    (
+        'Since his chief role was mediation, he was also viewed as the voice of the city.',
+        [('subject', 'he'), ('predicate', 'was'), ('predicate', 'viewed'), ('complement', 'as the voice')],
+        [('cause', 'Since')],
+    ),
 ]
 spine_blocks = analyze(spacy.load('en_core_web_sm', disable=['ner']), [s[0] for s in spine_samples])['blocks']
 for (text, exp_core, exp_signals), block in zip(spine_samples, spine_blocks):

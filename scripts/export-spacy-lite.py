@@ -19,8 +19,8 @@ from spacy import attrs as spacy_attrs
 from spacy.symbols import IDS as SPACY_SYMBOLS
 
 MODELS = {
-    "en": ("en_core_web_sm", "spacy-en-sm-3.8.0-r6"),
-    "es": ("es_core_news_sm", "spacy-es-sm-3.8.0-r2"),
+    "en": ("en_core_web_sm", "spacy-en-sm-3.8.0-r7"),
+    "es": ("es_core_news_sm", "spacy-es-sm-3.8.0-r3"),
 }
 
 

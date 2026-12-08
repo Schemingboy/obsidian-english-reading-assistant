@@ -10,7 +10,7 @@ const { noteEntries, updatedEntry, replaceEntry } = sandbox.module.exports.check
 assert(spacyLite && typeof spacyLite.analyzeAsync === 'function', 'embedded spacyLite engine must be present');
 assert.match(PACKS.en.sha256, /^[0-9a-f]{64}$/);
 assert.match(PACKS.es.sha256, /^[0-9a-f]{64}$/);
-assert.equal(analysisVersion('en', 'local'), 'spacy-en-sm-3.8.0-r6');
+assert.equal(analysisVersion('en', 'local'), 'spacy-en-sm-3.8.0-r7');
 assert.equal(analysisVersion('es', 'cloud'), CLOUD_VERSIONS.es);
 const cloudSrc = 'Although the rain delayed the train, she arrived on time.';
 const cloudBlock = alignCloudBlock(cloudSrc, {
@@ -36,9 +36,9 @@ assert.equal(locate('same same', 'same'), -1);
 assert.equal(locate('one same two same end', 'same', 'two ', ' end'), 13);
 assert.equal(locate('changed', 'old'), -1);
 assert.equal(locate('a unique sentence', 'unique'), 2);
-const good = { version: 'spacy-en-sm-3.8.0-r6', language: 'en', blocks: [{ groups: [{ start: 0, end: 5, text: 'hello' }], predicates: [], sentences: [{ start: 0, end: 5, text: 'hello' }], core: [{ start: 0, end: 5, text: 'hello', role: 'subject' }], signals: [] }] };
+const good = { version: 'spacy-en-sm-3.8.0-r7', language: 'en', blocks: [{ groups: [{ start: 0, end: 5, text: 'hello' }], predicates: [], sentences: [{ start: 0, end: 5, text: 'hello' }], core: [{ start: 0, end: 5, text: 'hello', role: 'subject' }], signals: [] }] };
+assert(!valid({ ...good, version: 'spacy-en-sm-3.8.0-r6' }, ['hello']));
 assert(!valid({ ...good, version: 'spacy-en-sm-3.8.0-r5' }, ['hello']));
-assert(!valid({ ...good, version: 'spacy-en-sm-3.8.0-r4' }, ['hello']));
 assert(valid(good, ['hello']));
 assert(!valid(good, ['world']));
 assert(!valid({ ...good, blocks: [{ ...good.blocks[0], core: [{ start: 0, end: 5, text: 'hello', role: 'unknown' }] }] }, ['hello']));

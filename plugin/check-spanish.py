@@ -14,7 +14,7 @@ import spacy
 from analyzer import analyze
 
 
-VERSION = "spacy-es-sm-3.8.0-r2"
+VERSION = "spacy-es-sm-3.8.0-r3"
 ROLES = {"main", "subordinate", "nonfinite"}
 CORE_ROLES = {"subject", "predicate", "complement"}
 SIGNAL_KINDS = {"contrast", "cause", "condition", "time", "relative", "addition"}
@@ -260,6 +260,20 @@ def main():
                 [],
             ),
         }
+        es_s5 = analyze(nlp, [
+            "El surgimiento de una pr\u00f3spera clase media urbana y una enorme clase obrera industrial (o proletariado) transform\u00f3 profundamente las relaciones sociales tradicionales.",
+            "Ni los soldados ni los ciudadanos ten\u00edan los recursos necesarios para resistir el invierno.",
+        ], language="es")["blocks"]
+        assert [(c["role"], c["text"]) for c in es_s5[0]["core"]] == [
+            ("subject", "El surgimiento"),
+            ("predicate", "transform\u00f3"),
+            ("complement", "las relaciones sociales tradicionales"),
+        ], es_s5[0]["core"]
+        assert [(c["role"], c["text"]) for c in es_s5[1]["core"]] == [
+            ("subject", "Ni los soldados ni los ciudadanos"),
+            ("predicate", "ten\u00edan"),
+            ("complement", "los recursos necesarios"),
+        ], es_s5[1]["core"]
         for name, (exp_core, exp_signals) in spine_expectations.items():
             blk = by_name.get(name) or {}
             got_core = [(c["role"], c["text"]) for c in blk.get("core", [])]
