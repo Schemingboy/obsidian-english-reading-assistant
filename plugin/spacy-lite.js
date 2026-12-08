@@ -93,6 +93,12 @@ const RE_CHAR_SPACE = /\s/;
 const RE_ALNUM = /[\p{L}\p{N}]/u;
 const RE_COMBINING = /\p{M}/u;
 
+const ASCII_WS = new Uint8Array(128);
+ASCII_WS[9] = 1; ASCII_WS[10] = 1; ASCII_WS[11] = 1; ASCII_WS[12] = 1; ASCII_WS[13] = 1; ASCII_WS[32] = 1;
+function isWsChar(code, ch) {
+  return code < 128 ? ASCII_WS[code] === 1 : RE_CHAR_SPACE.test(ch);
+}
+
 let _utf8Enc = null;
 let _utf8Dec = null;
 function encodeUtf8(str) {
@@ -238,8 +244,1012 @@ function murmurHash3_x86_128_uint64(val, seed, out, offset) {
 }
 
 /* -------------------------------------------------------------------------- */
-/* Model Loading (.era.gz -> parsed in-memory model with Float32 tensors)     */
+/* Inline Zero-Dependency WASM SIMD128 + Relaxed-FMA + i64 Compute Kernels    */
 /* -------------------------------------------------------------------------- */
+
+const ERAC_MAGIC = [0x45, 0x52, 0x41, 0x43]; // "ERAC"
+const ERAC_VERSION = 1;
+
+function lebU(v) {
+  const o = [];
+  do { let b = v & 0x7f; v >>>= 7; if (v) b |= 0x80; o.push(b); } while (v);
+  return o;
+}
+function lebS(v) {
+  const o = [];
+  let more = true;
+  while (more) {
+    let b = v & 0x7f; v >>= 7;
+    if ((v === 0 && (b & 0x40) === 0) || (v === -1 && (b & 0x40) !== 0)) more = false;
+    else b |= 0x80;
+    o.push(b);
+  }
+  return o;
+}
+function lebS64(v) {
+  let x = BigInt.asIntN(64, v);
+  const o = [];
+  let more = true;
+  while (more) {
+    let b = Number(x & 0x7fn); x >>= 7n;
+    if ((x === 0n && (b & 0x40) === 0) || (x === -1n && (b & 0x40) !== 0)) more = false;
+    else b |= 0x80;
+    o.push(b);
+  }
+  return o;
+}
+
+const _wSec = (id, b) => [id, ...lebU(b.length), ...b];
+const _wVec = items => [...lebU(items.length), ...items.flat()];
+const _wStr = s => { const b = [...encodeUtf8(s)]; return [...lebU(b.length), ...b]; };
+const W_I32 = 0x7f, W_I64 = 0x7e, W_F32 = 0x7d, W_V128 = 0x7b;
+const _lg = i => [0x20, ...lebU(i)];
+const _ls = i => [0x21, ...lebU(i)];
+const _lt = i => [0x22, ...lebU(i)];
+const _ic = n => [0x41, ...lebS(n)];
+const _lc = n => [0x42, ...lebS64(n)];
+const _fcBuf = new ArrayBuffer(4);
+const _fcF32 = new Float32Array(_fcBuf);
+const _fcU8 = new Uint8Array(_fcBuf);
+const _fc = x => { _fcF32[0] = x; return [0x43, _fcU8[0], _fcU8[1], _fcU8[2], _fcU8[3]]; };
+const _call = idx => [0x10, ...lebU(idx)];
+
+const _iEqz = [0x45], _iEq = [0x46], _iNe = [0x47], _iLtS = [0x48], _iGtS = [0x4a], _iLeS = [0x4c], _iGeS = [0x4e];
+const _iAdd = [0x6a], _iSub = [0x6b], _iMul = [0x6c], _iAnd = [0x71], _iOr = [0x72], _iShl = [0x74], _iShrU = [0x76];
+const _lAdd = [0x7c], _lMul = [0x7e], _lXor = [0x85], _lShl = [0x86], _lShrU = [0x88], _lRotl = [0x89];
+const _lExtU = [0xad];
+const _fGt = [0x5e], _fSqrt = [0x91], _fAdd = [0x92], _fSub = [0x93], _fMul = [0x94], _fDiv = [0x95];
+const _i32Load = (o = 0) => [0x28, 0x02, ...lebU(o)];
+const _i32Store = (o = 0) => [0x36, 0x02, ...lebU(o)];
+const _i32Load8U = (o = 0) => [0x2d, 0x00, ...lebU(o)];
+const _i32Store8 = (o = 0) => [0x3a, 0x00, ...lebU(o)];
+const _i64Load = (align = 0, o = 0) => [0x29, align, ...lebU(o)];
+const _i64Store = (align = 2, o = 0) => [0x37, align, ...lebU(o)];
+const _f32Load = (o = 0) => [0x2a, 0x02, ...lebU(o)];
+const _vLoad = (o = 0) => [0xfd, 0x00, 0x04, ...lebU(o)];
+const _vStore = (o = 0) => [0xfd, 0x0b, 0x04, ...lebU(o)];
+const _vSplat32 = (o = 0) => [0xfd, 0x09, 0x02, ...lebU(o)];
+const _f4Splat = [0xfd, ...lebU(0x13)];
+const _f4Ext = lane => [0xfd, ...lebU(0x1f), lane];
+const _f4Add = [0xfd, ...lebU(0xe4)], _f4Sub = [0xfd, ...lebU(0xe5)], _f4Mul = [0xfd, ...lebU(0xe6)], _f4Max = [0xfd, ...lebU(0xe9)];
+const _f4Madd = [0xfd, ...lebU(0x105)];
+const _vZero = [0xfd, 0x0c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+const _vShuffle = lanes => [0xfd, 0x0d, ...lanes];
+
+let _cachedBackend = null;
+const _wasmKernelCache = { fma: null, simd: null };
+const _wasmModuleCache = { fma: null, simd: null };
+
+function probeSimd128() {
+  if (typeof WebAssembly !== 'object' || typeof WebAssembly.validate !== 'function') return false;
+  try {
+    const b = [0, ..._vZero, ..._vZero, ..._f4Add, 0x0b];
+    return WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, b.length + 2, 1, b.length, ...b]));
+  } catch { return false; }
+}
+
+function probeRelaxedFma() {
+  if (typeof WebAssembly !== 'object' || typeof WebAssembly.validate !== 'function') return false;
+  try {
+    const b = [0, ..._vZero, ..._vZero, ..._vZero, ..._f4Madd, 0x0b];
+    return WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, b.length + 2, 1, b.length, ...b]));
+  } catch { return false; }
+}
+
+function detectBackend() {
+  if (_cachedBackend) return _cachedBackend;
+  if (probeRelaxedFma()) _cachedBackend = 'fma';
+  else if (probeSimd128()) _cachedBackend = 'simd';
+  else _cachedBackend = 'js';
+  return _cachedBackend;
+}
+
+function buildWasmKernels(useFma) {
+  const key = useFma ? 'fma' : 'simd';
+  if (_wasmKernelCache[key]) return _wasmKernelCache[key];
+
+  const madd = (a, b, c) => useFma ? [...a, ...b, ...c, ..._f4Madd] : [...a, ...b, ..._f4Mul, ...c, ..._f4Add];
+
+  function emitKLoop4x8({ pA0, pA1, pA2, pA3, pB, k, kEnd4, kTotal, a0, b0, b1, c00, c01, c10, c11, c20, c21, c30, c31 }) {
+    const step = kOff => {
+      const aO = kOff * 4, bO = kOff * 32;
+      return [
+        ..._lg(pB), ..._vLoad(bO), ..._ls(b0), ..._lg(pB), ..._vLoad(bO + 16), ..._ls(b1),
+        ...madd([..._lg(pA0), ..._vSplat32(aO), ..._lt(a0)], _lg(b0), _lg(c00)), ..._ls(c00),
+        ...madd(_lg(a0), _lg(b1), _lg(c01)), ..._ls(c01),
+        ...madd([..._lg(pA1), ..._vSplat32(aO), ..._lt(a0)], _lg(b0), _lg(c10)), ..._ls(c10),
+        ...madd(_lg(a0), _lg(b1), _lg(c11)), ..._ls(c11),
+        ...madd([..._lg(pA2), ..._vSplat32(aO), ..._lt(a0)], _lg(b0), _lg(c20)), ..._ls(c20),
+        ...madd(_lg(a0), _lg(b1), _lg(c21)), ..._ls(c21),
+        ...madd([..._lg(pA3), ..._vSplat32(aO), ..._lt(a0)], _lg(b0), _lg(c30)), ..._ls(c30),
+        ...madd(_lg(a0), _lg(b1), _lg(c31)), ..._ls(c31),
+      ];
+    };
+    return [
+      ..._ic(0), ..._ls(k),
+      0x02, 0x40, 0x03, 0x40,
+        ..._lg(k), ..._lg(kEnd4), ..._iGeS, 0x0d, 1,
+        ...step(0), ...step(1), ...step(2), ...step(3),
+        ..._lg(pA0), ..._ic(16), ..._iAdd, ..._ls(pA0),
+        ..._lg(pA1), ..._ic(16), ..._iAdd, ..._ls(pA1),
+        ..._lg(pA2), ..._ic(16), ..._iAdd, ..._ls(pA2),
+        ..._lg(pA3), ..._ic(16), ..._iAdd, ..._ls(pA3),
+        ..._lg(pB), ..._ic(128), ..._iAdd, ..._ls(pB),
+        ..._lg(k), ..._ic(4), ..._iAdd, ..._ls(k),
+        0x0c, 0,
+      0x0b, 0x0b,
+      // Tail for K % 4 != 0 (0 iterations when K % 4 == 0)
+      0x02, 0x40, 0x03, 0x40,
+        ..._lg(k), ..._lg(kTotal), ..._iGeS, 0x0d, 1,
+        ...step(0),
+        ..._lg(pA0), ..._ic(4), ..._iAdd, ..._ls(pA0),
+        ..._lg(pA1), ..._ic(4), ..._iAdd, ..._ls(pA1),
+        ..._lg(pA2), ..._ic(4), ..._iAdd, ..._ls(pA2),
+        ..._lg(pA3), ..._ic(4), ..._iAdd, ..._ls(pA3),
+        ..._lg(pB), ..._ic(32), ..._iAdd, ..._ls(pB),
+        ..._lg(k), ..._ic(1), ..._iAdd, ..._ls(k),
+        0x0c, 0,
+      0x0b, 0x0b
+    ];
+  }
+
+  // fn0: gemm_packed_4x8(A, Bp, bias, C, M, N, K, strideA, strideC) with M_TILE=128 L2 blocking
+  // Params: 0:A, 1:Bp, 2:bias, 3:C, 4:M, 5:N, 6:K, 7:strideA, 8:strideC
+  // i32 (9..23): 9:r, 10:n, 11:pA0, 12:pA1, 13:pA2, 14:pA3, 15:pB, 16:k, 17:kEnd4, 18:tmp, 19:bStride, 20:mEnd4, 21:m0, 22:mEnd, 23:pBBase
+  // v128 (24..34): 24:a0, 25:b0, 26:b1, 27..34:c00..c31
+  const type0 = [0x60, 9, W_I32, W_I32, W_I32, W_I32, W_I32, W_I32, W_I32, W_I32, W_I32, 0];
+  const fn0 = [
+    ..._wVec([[15, W_I32], [11, W_V128]]),
+    ..._lg(6), ..._ic(32), ..._iMul, ..._ls(19),
+    ..._lg(6), ..._ic(-4), ..._iAnd, ..._ls(17),
+    ..._ic(0), ..._ls(21),
+    // Outer M-tile loop (step 128: keeps 128x96 seq=48KB + out=48KB + 27KB Bp = 123KB < 256KB L2!)
+    0x02, 0x40, 0x03, 0x40,
+      ..._lg(21), ..._lg(4), ..._iGeS, 0x0d, 1,
+      ..._lg(21), ..._ic(128), ..._iAdd, ..._lt(22), ..._lg(4), ..._iGtS,
+      0x04, 0x40, ..._lg(4), ..._ls(22), 0x0b,
+      ..._lg(21), ..._lg(22), ..._lg(21), ..._iSub, ..._ic(-4), ..._iAnd, ..._iAdd, ..._ls(20),
+      ..._ic(0), ..._ls(10),
+      // N loop (step 8)
+      0x02, 0x40, 0x03, 0x40,
+        ..._lg(10), ..._lg(5), ..._iGeS, 0x0d, 1,
+        ..._lg(1), ..._lg(10), ..._ic(3), ..._iShrU, ..._lg(19), ..._iMul, ..._iAdd, ..._ls(23),
+        ..._lg(21), ..._ls(9),
+        // 4-row micro-kernel loop
+        0x02, 0x40, 0x03, 0x40,
+          ..._lg(9), ..._lg(20), ..._iGeS, 0x0d, 1,
+          ..._lg(2), ..._iEqz,
+          0x04, 0x40,
+            ..._vZero, ..._lt(27), ..._lt(29), ..._lt(31), ..._ls(33),
+            ..._vZero, ..._lt(28), ..._lt(30), ..._lt(32), ..._ls(34),
+          0x05,
+            ..._lg(2), ..._lg(10), ..._ic(2), ..._iShl, ..._iAdd, ..._lt(18),
+            ..._vLoad(0), ..._lt(27), ..._lt(29), ..._lt(31), ..._ls(33),
+            ..._lg(18), ..._vLoad(16), ..._lt(28), ..._lt(30), ..._lt(32), ..._ls(34),
+          0x0b,
+          ..._lg(0), ..._lg(9), ..._lg(7), ..._iMul, ..._iAdd, ..._lt(11), ..._lg(7), ..._iAdd, ..._lt(12), ..._lg(7), ..._iAdd, ..._lt(13), ..._lg(7), ..._iAdd, ..._ls(14),
+          ..._lg(23), ..._ls(15),
+          ...emitKLoop4x8({ pA0: 11, pA1: 12, pA2: 13, pA3: 14, pB: 15, k: 16, kEnd4: 17, kTotal: 6, a0: 24, b0: 25, b1: 26, c00: 27, c01: 28, c10: 29, c11: 30, c20: 31, c21: 32, c30: 33, c31: 34 }),
+          ..._lg(3), ..._lg(9), ..._lg(8), ..._iMul, ..._iAdd, ..._lg(10), ..._ic(2), ..._iShl, ..._iAdd, ..._lt(18),
+          ..._lg(27), ..._vStore(0), ..._lg(18), ..._lg(28), ..._vStore(16),
+          ..._lg(18), ..._lg(8), ..._iAdd, ..._lt(18), ..._lg(29), ..._vStore(0), ..._lg(18), ..._lg(30), ..._vStore(16),
+          ..._lg(18), ..._lg(8), ..._iAdd, ..._lt(18), ..._lg(31), ..._vStore(0), ..._lg(18), ..._lg(32), ..._vStore(16),
+          ..._lg(18), ..._lg(8), ..._iAdd, ..._lt(18), ..._lg(33), ..._vStore(0), ..._lg(18), ..._lg(34), ..._vStore(16),
+          ..._lg(9), ..._ic(4), ..._iAdd, ..._ls(9),
+          0x0c, 0,
+        0x0b, 0x0b,
+        // 1-row tail loop
+        0x02, 0x40, 0x03, 0x40,
+          ..._lg(9), ..._lg(22), ..._iGeS, 0x0d, 1,
+          ..._lg(2), ..._iEqz,
+          0x04, 0x40, ..._vZero, ..._ls(27), ..._vZero, ..._ls(28),
+          0x05, ..._lg(2), ..._lg(10), ..._ic(2), ..._iShl, ..._iAdd, ..._lt(18), ..._vLoad(0), ..._ls(27), ..._lg(18), ..._vLoad(16), ..._ls(28),
+          0x0b,
+          ..._lg(0), ..._lg(9), ..._lg(7), ..._iMul, ..._iAdd, ..._ls(11),
+          ..._lg(23), ..._ls(15),
+          ..._ic(0), ..._ls(16),
+          0x02, 0x40, 0x03, 0x40,
+            ..._lg(16), ..._lg(6), ..._iGeS, 0x0d, 1,
+            ...madd([..._lg(11), ..._vSplat32(0), ..._lt(24)], [..._lg(15), ..._vLoad(0)], _lg(27)), ..._ls(27),
+            ...madd(_lg(24), [..._lg(15), ..._vLoad(16)], _lg(28)), ..._ls(28),
+            ..._lg(11), ..._ic(4), ..._iAdd, ..._ls(11), ..._lg(15), ..._ic(32), ..._iAdd, ..._ls(15), ..._lg(16), ..._ic(1), ..._iAdd, ..._ls(16),
+            0x0c, 0,
+          0x0b, 0x0b,
+          ..._lg(3), ..._lg(9), ..._lg(8), ..._iMul, ..._iAdd, ..._lg(10), ..._ic(2), ..._iShl, ..._iAdd, ..._lt(18),
+          ..._lg(27), ..._vStore(0), ..._lg(18), ..._lg(28), ..._vStore(16),
+          ..._lg(9), ..._ic(1), ..._iAdd, ..._ls(9),
+          0x0c, 0,
+        0x0b, 0x0b,
+        ..._lg(10), ..._ic(8), ..._iAdd, ..._ls(10),
+        0x0c, 0,
+      0x0b, 0x0b,
+      ..._lg(21), ..._ic(128), ..._iAdd, ..._ls(21),
+      0x0c, 0,
+    0x0b, 0x0b, 0x0b
+  ];
+
+  // fn1: gemm_maxout3_4x8_indexed(seqPtr, Bp, bias, outPtr, rowIdxPtr, M, nO, K)
+  // Zero-copy expandWindow + layer-wise pad shrinkage via rowIdx[] + M_TILE=128 L2 blocking + fused maxout(3)
+  // Keeping p=0..2 inside 4-row micro-tile reuses the 2.3KB overlapping A window 3x in L1d and writes out only ONCE.
+  // Params: 0:seqPtr, 1:Bp, 2:bias, 3:outPtr, 4:rowIdxPtr, 5:M, 6:nO, 7:K
+  // i32 (8..27): 8:r, 9:n, 10:p, 11:pA0, 12:pA1, 13:pA2, 14:pA3, 15:pB, 16:k, 17:kEnd4, 18:tmp, 19:bStride, 20:mEnd4, 21:strideOut, 22:m0, 23:mEnd, 24:bA0, 25:bA1, 26:bA2, 27:bA3
+  // v128 (28..46): 28:a0, 29:b0, 30:b1, 31..38:c00..c31, 39..46:max00..max31
+  const type1 = [0x60, 8, W_I32, W_I32, W_I32, W_I32, W_I32, W_I32, W_I32, W_I32, 0];
+  const loadSeqWin = idxOff => [
+    ..._lg(0),
+    ..._lg(4), ..._lg(8), ..._ic(2), ..._iShl, ..._iAdd, ..._i32Load(idxOff), ..._ic(1), ..._iSub, ..._ic(384), ..._iMul,
+    ..._iAdd
+  ];
+  const fn1 = [
+    ..._wVec([[20, W_I32], [19, W_V128]]),
+    ..._lg(7), ..._ic(32), ..._iMul, ..._ls(19),
+    ..._lg(7), ..._ic(-4), ..._iAnd, ..._ls(17),
+    ..._lg(6), ..._ic(2), ..._iShl, ..._ls(21),
+    ..._ic(0), ..._ls(22),
+    // Outer M-tile loop (step 128: keeps seq=48KB + out=48KB + Bp=27KB = 123KB < 256KB L2!)
+    0x02, 0x40, 0x03, 0x40,
+      ..._lg(22), ..._lg(5), ..._iGeS, 0x0d, 1,
+      ..._lg(22), ..._ic(128), ..._iAdd, ..._lt(23), ..._lg(5), ..._iGtS,
+      0x04, 0x40, ..._lg(5), ..._ls(23), 0x0b,
+      ..._lg(22), ..._lg(23), ..._lg(22), ..._iSub, ..._ic(-4), ..._iAnd, ..._iAdd, ..._ls(20),
+      ..._ic(0), ..._ls(9),
+      // N loop (step 8)
+      0x02, 0x40, 0x03, 0x40,
+        ..._lg(9), ..._lg(6), ..._iGeS, 0x0d, 1,
+        ..._lg(22), ..._ls(8),
+        // 4-row micro-kernel
+        0x02, 0x40, 0x03, 0x40,
+          ..._lg(8), ..._lg(20), ..._iGeS, 0x0d, 1,
+          ...loadSeqWin(0), ..._ls(24),
+          ...loadSeqWin(4), ..._ls(25),
+          ...loadSeqWin(8), ..._ls(26),
+          ...loadSeqWin(12), ..._ls(27),
+          ..._ic(0), ..._ls(10),
+          0x02, 0x40, 0x03, 0x40,
+            ..._lg(10), ..._ic(3), ..._iGeS, 0x0d, 1,
+            ..._lg(2), ..._lg(9), ..._ic(3), ..._iShrU, ..._ic(3), ..._iMul, ..._lg(10), ..._iAdd, ..._ic(5), ..._iShl, ..._iAdd, ..._lt(18),
+            ..._vLoad(0), ..._lt(31), ..._lt(33), ..._lt(35), ..._ls(37),
+            ..._lg(18), ..._vLoad(16), ..._lt(32), ..._lt(34), ..._lt(36), ..._ls(38),
+            ..._lg(24), ..._ls(11), ..._lg(25), ..._ls(12), ..._lg(26), ..._ls(13), ..._lg(27), ..._ls(14),
+            ..._lg(1), ..._lg(9), ..._ic(3), ..._iShrU, ..._ic(3), ..._iMul, ..._lg(10), ..._iAdd, ..._lg(19), ..._iMul, ..._iAdd, ..._ls(15),
+            ...emitKLoop4x8({ pA0: 11, pA1: 12, pA2: 13, pA3: 14, pB: 15, k: 16, kEnd4: 17, kTotal: 7, a0: 28, b0: 29, b1: 30, c00: 31, c01: 32, c10: 33, c11: 34, c20: 35, c21: 36, c30: 37, c31: 38 }),
+            ..._lg(10), ..._iEqz,
+            0x04, 0x40, ...[0, 1, 2, 3, 4, 5, 6, 7].flatMap(j => [..._lg(31 + j), ..._ls(39 + j)]),
+            0x05, ...[0, 1, 2, 3, 4, 5, 6, 7].flatMap(j => [..._lg(39 + j), ..._lg(31 + j), ..._f4Max, ..._ls(39 + j)]),
+            0x0b,
+            ..._lg(10), ..._ic(1), ..._iAdd, ..._ls(10),
+            0x0c, 0,
+          0x0b, 0x0b,
+          ..._lg(3), ..._lg(8), ..._lg(21), ..._iMul, ..._iAdd, ..._lg(9), ..._ic(2), ..._iShl, ..._iAdd, ..._lt(18),
+          ..._lg(39), ..._vStore(0), ..._lg(18), ..._lg(40), ..._vStore(16),
+          ..._lg(18), ..._lg(21), ..._iAdd, ..._lt(18), ..._lg(41), ..._vStore(0), ..._lg(18), ..._lg(42), ..._vStore(16),
+          ..._lg(18), ..._lg(21), ..._iAdd, ..._lt(18), ..._lg(43), ..._vStore(0), ..._lg(18), ..._lg(44), ..._vStore(16),
+          ..._lg(18), ..._lg(21), ..._iAdd, ..._lt(18), ..._lg(45), ..._vStore(0), ..._lg(18), ..._lg(46), ..._vStore(16),
+          ..._lg(8), ..._ic(4), ..._iAdd, ..._ls(8),
+          0x0c, 0,
+        0x0b, 0x0b,
+        // 1-row tail
+        0x02, 0x40, 0x03, 0x40,
+          ..._lg(8), ..._lg(23), ..._iGeS, 0x0d, 1,
+          ...loadSeqWin(0), ..._ls(24),
+          ..._ic(0), ..._ls(10),
+          0x02, 0x40, 0x03, 0x40,
+            ..._lg(10), ..._ic(3), ..._iGeS, 0x0d, 1,
+            ..._lg(2), ..._lg(9), ..._ic(3), ..._iShrU, ..._ic(3), ..._iMul, ..._lg(10), ..._iAdd, ..._ic(5), ..._iShl, ..._iAdd, ..._lt(18),
+            ..._vLoad(0), ..._ls(31), ..._lg(18), ..._vLoad(16), ..._ls(32),
+            ..._lg(24), ..._ls(11),
+            ..._lg(1), ..._lg(9), ..._ic(3), ..._iShrU, ..._ic(3), ..._iMul, ..._lg(10), ..._iAdd, ..._lg(19), ..._iMul, ..._iAdd, ..._ls(15),
+            ..._ic(0), ..._ls(16),
+            0x02, 0x40, 0x03, 0x40,
+              ..._lg(16), ..._lg(7), ..._iGeS, 0x0d, 1,
+              ...madd([..._lg(11), ..._vSplat32(0), ..._lt(28)], [..._lg(15), ..._vLoad(0)], _lg(31)), ..._ls(31),
+              ...madd(_lg(28), [..._lg(15), ..._vLoad(16)], _lg(32)), ..._ls(32),
+              ..._lg(11), ..._ic(4), ..._iAdd, ..._ls(11), ..._lg(15), ..._ic(32), ..._iAdd, ..._ls(15), ..._lg(16), ..._ic(1), ..._iAdd, ..._ls(16),
+              0x0c, 0,
+            0x0b, 0x0b,
+            ..._lg(10), ..._iEqz,
+            0x04, 0x40, ..._lg(31), ..._ls(39), ..._lg(32), ..._ls(40),
+            0x05, ..._lg(39), ..._lg(31), ..._f4Max, ..._ls(39), ..._lg(40), ..._lg(32), ..._f4Max, ..._ls(40),
+            0x0b,
+            ..._lg(10), ..._ic(1), ..._iAdd, ..._ls(10),
+            0x0c, 0,
+          0x0b, 0x0b,
+          ..._lg(3), ..._lg(8), ..._lg(21), ..._iMul, ..._iAdd, ..._lg(9), ..._ic(2), ..._iShl, ..._iAdd, ..._lt(18),
+          ..._lg(39), ..._vStore(0), ..._lg(18), ..._lg(40), ..._vStore(16),
+          ..._lg(8), ..._ic(1), ..._iAdd, ..._ls(8),
+          0x0c, 0,
+        0x0b, 0x0b,
+        ..._lg(9), ..._ic(8), ..._iAdd, ..._ls(9),
+        0x0c, 0,
+      0x0b, 0x0b,
+      ..._lg(22), ..._ic(128), ..._iAdd, ..._ls(22),
+      0x0c, 0,
+    0x0b, 0x0b, 0x0b
+  ];
+
+  // fn2: layernorm_residual_96_indexed(seqPtr, outPtr, GPtr, bPtr, rowIdxPtr, nRows, dstPtr)
+  // Computes: dst[m] (or seq[rowIdx[m]] if dstPtr==0) = seq[rowIdx[m]] + LayerNorm(out[m], G, b) for width=96
+  // Params: 0:seq, 1:out, 2:G, 3:b, 4:rowIdx, 5:nRows, 6:dst
+  // i32 (7..11): 7:m, 8:j, 9:pS, 10:pO, 11:pD
+  // f32 (12..13): 12:mu, 13:invStd
+  // v128 (14..18): 14:vsum, 15:vsq, 16:vmu, 17:vinv, 18:vx
+  const type2 = [0x60, 7, W_I32, W_I32, W_I32, W_I32, W_I32, W_I32, W_I32, 0];
+  const fn2 = [
+    ..._wVec([[5, W_I32], [2, W_F32], [5, W_V128]]),
+    ..._ic(0), ..._ls(7),
+    0x02, 0x40, 0x03, 0x40,
+      ..._lg(7), ..._lg(5), ..._iGeS, 0x0d, 1,
+      ..._lg(0), ..._lg(4), ..._lg(7), ..._ic(2), ..._iShl, ..._iAdd, ..._i32Load(0), ..._ic(384), ..._iMul, ..._iAdd, ..._ls(9),
+      ..._lg(1), ..._lg(7), ..._ic(384), ..._iMul, ..._iAdd, ..._ls(10),
+      ..._lg(6), ..._iEqz,
+      0x04, 0x40, ..._lg(9), ..._ls(11),
+      0x05, ..._lg(6), ..._lg(7), ..._ic(384), ..._iMul, ..._iAdd, ..._ls(11),
+      0x0b,
+      ..._vZero, ..._ls(14),
+      ..._ic(0), ..._ls(8),
+      0x02, 0x40, 0x03, 0x40,
+        ..._lg(8), ..._ic(384), ..._iGeS, 0x0d, 1,
+        ..._lg(14), ..._lg(10), ..._lg(8), ..._iAdd, ..._vLoad(0), ..._f4Add, ..._lg(10), ..._lg(8), ..._iAdd, ..._vLoad(16), ..._f4Add, ..._ls(14),
+        ..._lg(8), ..._ic(32), ..._iAdd, ..._ls(8),
+        0x0c, 0,
+      0x0b, 0x0b,
+      ..._lg(14), ..._f4Ext(0), ..._lg(14), ..._f4Ext(1), ..._fAdd, ..._lg(14), ..._f4Ext(2), ..._fAdd, ..._lg(14), ..._f4Ext(3), ..._fAdd,
+      ..._fc(1 / 96), ..._fMul, ..._ls(12),
+      ..._lg(12), ..._f4Splat, ..._ls(16),
+      ..._vZero, ..._ls(15),
+      ..._ic(0), ..._ls(8),
+      0x02, 0x40, 0x03, 0x40,
+        ..._lg(8), ..._ic(384), ..._iGeS, 0x0d, 1,
+        ...madd([..._lg(10), ..._lg(8), ..._iAdd, ..._vLoad(0), ..._lg(16), ..._f4Sub, ..._lt(18)], _lg(18), _lg(15)), ..._ls(15),
+        ...madd([..._lg(10), ..._lg(8), ..._iAdd, ..._vLoad(16), ..._lg(16), ..._f4Sub, ..._lt(18)], _lg(18), _lg(15)), ..._ls(15),
+        ..._lg(8), ..._ic(32), ..._iAdd, ..._ls(8),
+        0x0c, 0,
+      0x0b, 0x0b,
+      ..._fc(1.0),
+      ..._lg(15), ..._f4Ext(0), ..._lg(15), ..._f4Ext(1), ..._fAdd, ..._lg(15), ..._f4Ext(2), ..._fAdd, ..._lg(15), ..._f4Ext(3), ..._fAdd,
+      ..._fc(1 / 96), ..._fMul, ..._fc(1e-8), ..._fAdd, ..._fSqrt, ..._fDiv, ..._ls(13),
+      ..._lg(13), ..._f4Splat, ..._ls(17),
+      ..._ic(0), ..._ls(8),
+      0x02, 0x40, 0x03, 0x40,
+        ..._lg(8), ..._ic(384), ..._iGeS, 0x0d, 1,
+        ..._lg(11), ..._lg(8), ..._iAdd,
+        ..._lg(9), ..._lg(8), ..._iAdd, ..._vLoad(0),
+        ...madd(
+          [..._lg(10), ..._lg(8), ..._iAdd, ..._vLoad(0), ..._lg(16), ..._f4Sub, ..._lg(17), ..._f4Mul],
+          [..._lg(2), ..._lg(8), ..._iAdd, ..._vLoad(0)],
+          [..._lg(3), ..._lg(8), ..._iAdd, ..._vLoad(0)]
+        ),
+        ..._f4Add, ..._vStore(0),
+        ..._lg(11), ..._lg(8), ..._iAdd,
+        ..._lg(9), ..._lg(8), ..._iAdd, ..._vLoad(16),
+        ...madd(
+          [..._lg(10), ..._lg(8), ..._iAdd, ..._vLoad(16), ..._lg(16), ..._f4Sub, ..._lg(17), ..._f4Mul],
+          [..._lg(2), ..._lg(8), ..._iAdd, ..._vLoad(16)],
+          [..._lg(3), ..._lg(8), ..._iAdd, ..._vLoad(16)]
+        ),
+        ..._f4Add, ..._vStore(16),
+        ..._lg(8), ..._ic(32), ..._iAdd, ..._ls(8),
+        0x0c, 0,
+      0x0b, 0x0b,
+      ..._lg(7), ..._ic(1), ..._iAdd, ..._ls(7),
+      0x0c, 0,
+    0x0b, 0x0b, 0x0b
+  ];
+
+  // fn3 (internal): first_live_child(headArr, h, T, pArcNext, pArcChild) -> i32
+  // Params: 0:headArr, 1:h, 2:T, 3:pArcNext, 4:pArcChild; Locals: 5:idx, 6:c
+  const type3 = [0x60, 5, W_I32, W_I32, W_I32, W_I32, W_I32, 1, W_I32];
+  const fn3 = [
+    ..._wVec([[2, W_I32]]),
+    ..._lg(1), ..._ic(0), ..._iLtS, ..._lg(1), ..._lg(2), ..._iGeS, ..._iOr,
+    0x04, 0x40, ..._ic(-1), 0x0f, 0x0b,
+    ..._lg(0), ..._lg(1), ..._ic(2), ..._iShl, ..._iAdd, ..._i32Load(0), ..._ls(5),
+    0x02, 0x40, 0x03, 0x40,
+      ..._lg(5), ..._ic(-1), ..._iEq, 0x0d, 1,
+      ..._lg(4), ..._lg(5), ..._ic(2), ..._iShl, ..._iAdd, ..._i32Load(0), ..._lt(6), ..._ic(-1), ..._iNe,
+      0x04, 0x40, ..._lg(6), 0x0f, 0x0b,
+      ..._lg(3), ..._lg(5), ..._ic(2), ..._iShl, ..._iAdd, ..._i32Load(0), ..._ls(5),
+      0x0c, 0,
+    0x0b, 0x0b,
+    ..._ic(-1), 0x0b
+  ];
+
+  // fn4 (internal): add_arc(h, c, clsIdx, pHeads, pLHead, pRHead, pArcNext, pArcChild, pArcLbl, arcN) -> newArcN
+  // Params: 0:h, 1:c, 2:clsIdx, 3:pHeads, 4:pLHead, 5:pRHead, 6:pArcNext, 7:pArcChild, 8:pArcLbl, 9:arcN
+  // Locals i32 (10..13): 10:oldH, 11:headArr, 12:top, 13:idx
+  const type4 = [0x60, 10, W_I32, W_I32, W_I32, W_I32, W_I32, W_I32, W_I32, W_I32, W_I32, W_I32, 1, W_I32];
+  const fn4 = [
+    ..._wVec([[4, W_I32]]),
+    ..._lg(3), ..._lg(1), ..._ic(2), ..._iShl, ..._iAdd, ..._i32Load(0), ..._lt(10), ..._ic(0), ..._iGeS,
+    0x04, 0x40,
+      // delArc(oldH, c)
+      ..._lg(10), ..._lg(1), ..._iGtS,
+      0x04, 0x40, ..._lg(4), ..._ls(11), 0x05, ..._lg(5), ..._ls(11), 0x0b,
+      ..._lg(11), ..._lg(10), ..._ic(2), ..._iShl, ..._iAdd, ..._i32Load(0), ..._lt(12), ..._ic(-1), ..._iNe,
+      0x04, 0x40,
+        ..._lg(7), ..._lg(12), ..._ic(2), ..._iShl, ..._iAdd, ..._i32Load(0), ..._lg(1), ..._iEq,
+        0x04, 0x40,
+          ..._lg(11), ..._lg(10), ..._ic(2), ..._iShl, ..._iAdd,
+          ..._lg(6), ..._lg(12), ..._ic(2), ..._iShl, ..._iAdd, ..._i32Load(0), ..._i32Store(0),
+        0x05,
+          ..._lg(6), ..._lg(12), ..._ic(2), ..._iShl, ..._iAdd, ..._i32Load(0), ..._ls(13),
+          0x02, 0x40, 0x03, 0x40,
+            ..._lg(13), ..._ic(-1), ..._iEq, 0x0d, 1,
+            ..._lg(7), ..._lg(13), ..._ic(2), ..._iShl, ..._iAdd, ..._i32Load(0), ..._lg(1), ..._iEq,
+            0x04, 0x40,
+              ..._lg(7), ..._lg(13), ..._ic(2), ..._iShl, ..._iAdd, ..._ic(-1), ..._i32Store(0),
+              0x0c, 2,
+            0x0b,
+            ..._lg(6), ..._lg(13), ..._ic(2), ..._iShl, ..._iAdd, ..._i32Load(0), ..._ls(13),
+            0x0c, 0,
+          0x0b, 0x0b,
+        0x0b,
+      0x0b,
+    0x0b,
+    // Push new arc onto lHead[h] or rHead[h]
+    ..._lg(0), ..._lg(1), ..._iGtS,
+    0x04, 0x40, ..._lg(4), ..._ls(11), 0x05, ..._lg(5), ..._ls(11), 0x0b,
+    ..._lg(6), ..._lg(9), ..._ic(2), ..._iShl, ..._iAdd,
+    ..._lg(11), ..._lg(0), ..._ic(2), ..._iShl, ..._iAdd, ..._i32Load(0), ..._i32Store(0),
+    ..._lg(7), ..._lg(9), ..._ic(2), ..._iShl, ..._iAdd, ..._lg(1), ..._i32Store(0),
+    ..._lg(8), ..._lg(9), ..._ic(2), ..._iShl, ..._iAdd, ..._lg(2), ..._i32Store(0),
+    ..._lg(11), ..._lg(0), ..._ic(2), ..._iShl, ..._iAdd, ..._lg(9), ..._i32Store(0),
+    ..._lg(3), ..._lg(1), ..._ic(2), ..._iShl, ..._iAdd, ..._lg(0), ..._i32Store(0),
+    ..._lg(9), ..._ic(1), ..._iAdd, 0x0b
+  ];
+
+  // fn5 (internal): parser_step_lazy(pX64, pCached02, pCfg, s0EqB0m1) -> bestClass
+  // Lazy f3..f7 128-dim GEMV on first hit + SIMD stateVec + maxout(2) + upper GEMV + valid-move argmax!
+  // Params: 0:pX64, 1:pCached02, 2:pCfg, 3:s0EqB0m1
+  // i32 (4..24): 4:pScratch, 5:pStateVec, 6:pHidden, 7:pScores, 8:pLB, 9:pLPad, 10:pPre37W,
+  //              11:pCached37(->pMoveTypes), 12:pComputed37(->pMoveFlags), 13:f/o/c, 14:j/k, 15:id/flags,
+  //              16:src/pX, 17:dst/pW, 18:slot/mv, 19:bestClass, 20:nMoves, 21:nMoves8, 22:pUWp, 23:pUB, 24:o2
+  // f32 (25..26): 25:bestScore, 26:sc
+  // v128 (27..31): 27:v0, 28:v1, 29:a0, 30:c0, 31:c1
+  const type5 = [0x60, 4, W_I32, W_I32, W_I32, W_I32, 1, W_I32];
+  const shufEven = [0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27];
+  const shufOdd  = [4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31];
+  const fn5 = [
+    ..._wVec([[21, W_I32], [2, W_F32], [5, W_V128]]),
+    ..._lg(2), ..._i32Load(44), ..._lt(4), ..._ic(64), ..._iAdd, ..._ls(5),
+    ..._lg(4), ..._ic(576), ..._iAdd, ..._ls(6),
+    ..._lg(4), ..._ic(832), ..._iAdd, ..._ls(7),
+    ..._lg(2), ..._i32Load(12), ..._ls(8),
+    ..._lg(2), ..._i32Load(16), ..._ls(9),
+    ..._lg(2), ..._i32Load(8), ..._ls(10),
+    ..._lg(2), ..._i32Load(0), ..._ls(11),
+    ..._lg(2), ..._i32Load(4), ..._ls(12),
+    // 1a. Copy lB -> stateVec (512 bytes)
+    ..._ic(0), ..._ls(14),
+    0x02, 0x40, 0x03, 0x40,
+      ..._lg(14), ..._ic(512), ..._iGeS, 0x0d, 1,
+      ..._lg(5), ..._lg(14), ..._iAdd, ..._lg(8), ..._lg(14), ..._iAdd, ..._vLoad(0), ..._vStore(0),
+      ..._lg(5), ..._lg(14), ..._iAdd, ..._lg(8), ..._lg(14), ..._iAdd, ..._vLoad(16), ..._vStore(16),
+      ..._lg(14), ..._ic(32), ..._iAdd, ..._ls(14),
+      0x0c, 0,
+    0x0b, 0x0b,
+    // 1b. Accumulate 8 features (f0..f2 precomputed, f3..f7 lazy on first hit!)
+    ..._ic(0), ..._ls(13),
+    0x02, 0x40, 0x03, 0x40,
+      ..._lg(13), ..._ic(8), ..._iGeS, 0x0d, 1,
+      ..._lg(4), ..._lg(13), ..._ic(2), ..._iShl, ..._iAdd, ..._i32Load(0), ..._lt(15), ..._ic(0), ..._iLtS,
+      0x04, 0x40,
+        // id < 0 -> lPad + f * 512
+        ..._lg(9), ..._lg(13), ..._ic(9), ..._iShl, ..._iAdd, ..._ls(16),
+      0x05,
+        ..._lg(13), ..._ic(3), ..._iLtS,
+        0x04, 0x40,
+          // f < 3 -> cached02 + id * 1536 + f * 512
+          ..._lg(1), ..._lg(15), ..._ic(1536), ..._iMul, ..._iAdd, ..._lg(13), ..._ic(9), ..._iShl, ..._iAdd, ..._ls(16),
+        0x05,
+          // f >= 3 -> slot = id * 5 + (f - 3)
+          ..._lg(15), ..._ic(5), ..._iMul, ..._lg(13), ..._ic(3), ..._iSub, ..._iAdd, ..._lt(18),
+          ..._ic(9), ..._iShl, ..._lg(11), ..._iAdd, ..._ls(16),
+          // if (computed37[slot] == 0) compute lazy GEMV X64[id] @ pre37W[f-3] -> src
+          ..._lg(12), ..._lg(18), ..._iAdd, ..._i32Load8U(0), ..._iEqz,
+          0x04, 0x40,
+            ..._lg(12), ..._lg(18), ..._iAdd, ..._ic(1), ..._i32Store8(0),
+            // pX = pX64 + (id << 8), baseW = pPre37W + ((f - 3) << 15)
+            ..._lg(0), ..._lg(15), ..._ic(8), ..._iShl, ..._iAdd, ..._ls(18), // reuse local 18 as pX!
+            ..._ic(0), ..._ls(24),
+            0x02, 0x40, 0x03, 0x40,
+              ..._lg(24), ..._ic(128), ..._iGeS, 0x0d, 1,
+              ..._vZero, ..._ls(30), ..._vZero, ..._ls(31),
+              // pW = pPre37W + ((f - 3) << 15) + (o2 << 8)
+              ..._lg(10), ..._lg(13), ..._ic(3), ..._iSub, ..._ic(15), ..._iShl, ..._iAdd, ..._lg(24), ..._ic(8), ..._iShl, ..._iAdd, ..._ls(17),
+              ..._ic(0), ..._ls(14),
+              0x02, 0x40, 0x03, 0x40,
+                ..._lg(14), ..._ic(256), ..._iGeS, 0x0d, 1,
+                ...[0, 1, 2, 3].flatMap(j => [
+                  ...madd([..._lg(18), ..._lg(14), ..._iAdd, ..._vSplat32(j * 4), ..._lt(29)], [..._lg(17), ..._vLoad(j * 32)], _lg(30)), ..._ls(30),
+                  ...madd(_lg(29), [..._lg(17), ..._vLoad(j * 32 + 16)], _lg(31)), ..._ls(31),
+                ]),
+                ..._lg(17), ..._ic(128), ..._iAdd, ..._ls(17),
+                ..._lg(14), ..._ic(16), ..._iAdd, ..._ls(14),
+                0x0c, 0,
+              0x0b, 0x0b,
+              ..._lg(16), ..._lg(24), ..._ic(2), ..._iShl, ..._iAdd, ..._lt(17),
+              ..._lg(30), ..._vStore(0), ..._lg(17), ..._lg(31), ..._vStore(16),
+              ..._lg(24), ..._ic(8), ..._iAdd, ..._ls(24),
+              0x0c, 0,
+            0x0b, 0x0b,
+          0x0b,
+        0x0b,
+      0x0b,
+      // stateVec += src (512 bytes)
+      ..._ic(0), ..._ls(14),
+      0x02, 0x40, 0x03, 0x40,
+        ..._lg(14), ..._ic(512), ..._iGeS, 0x0d, 1,
+        ..._lg(5), ..._lg(14), ..._iAdd, ..._lt(17), ..._lg(17), ..._vLoad(0), ..._lg(16), ..._lg(14), ..._iAdd, ..._vLoad(0), ..._f4Add, ..._vStore(0),
+        ..._lg(17), ..._lg(17), ..._vLoad(16), ..._lg(16), ..._lg(14), ..._iAdd, ..._vLoad(16), ..._f4Add, ..._vStore(16),
+        ..._lg(14), ..._ic(32), ..._iAdd, ..._ls(14),
+        0x0c, 0,
+      0x0b, 0x0b,
+      ..._lg(13), ..._ic(1), ..._iAdd, ..._ls(13),
+      0x0c, 0,
+    0x0b, 0x0b,
+    // 2. Maxout(2) stateVec[128] -> hidden[64]
+    ..._ic(0), ..._ls(13),
+    0x02, 0x40, 0x03, 0x40,
+      ..._lg(13), ..._ic(256), ..._iGeS, 0x0d, 1,
+      ..._lg(5), ..._lg(13), ..._ic(1), ..._iShl, ..._iAdd, ..._lt(16), ..._vLoad(0), ..._ls(27), ..._lg(16), ..._vLoad(16), ..._ls(28),
+      ..._lg(6), ..._lg(13), ..._iAdd, ..._lg(27), ..._lg(28), ..._vShuffle(shufEven), ..._lg(27), ..._lg(28), ..._vShuffle(shufOdd), ..._f4Max, ..._vStore(0),
+      ..._lg(13), ..._ic(16), ..._iAdd, ..._ls(13),
+      0x0c, 0,
+    0x0b, 0x0b,
+    // 3. Upper GEMV hidden[64] @ uWp + uB -> scores[nMoves8] (skipping 8-col panels with zero valid move types!)
+    // Build 5-bit activeMask in local 18 from validMT[0..4] at pScratch+32..36
+    ..._lg(4), ..._i32Load8U(32),
+    ..._lg(4), ..._i32Load8U(33), ..._ic(1), ..._iShl, ..._iOr,
+    ..._lg(4), ..._i32Load8U(34), ..._ic(2), ..._iShl, ..._iOr,
+    ..._lg(4), ..._i32Load8U(35), ..._ic(3), ..._iShl, ..._iOr,
+    ..._lg(4), ..._i32Load8U(36), ..._ic(4), ..._iShl, ..._iOr, ..._ls(18),
+    ..._lg(2), ..._i32Load(20), ..._ls(22),
+    ..._lg(2), ..._i32Load(24), ..._ls(23),
+    ..._lg(2), ..._i32Load(36), ..._ls(20),
+    ..._lg(2), ..._i32Load(40), ..._ls(21),
+    ..._ic(0), ..._ls(13),
+    0x02, 0x40, 0x03, 0x40,
+      ..._lg(13), ..._lg(21), ..._iGeS, 0x0d, 1,
+      // Check (panelMask[o >> 3] & activeMask) != 0 before computing 64-K GEMV
+      ..._lg(4), ..._lg(13), ..._ic(3), ..._iShrU, ..._iAdd, ..._i32Load8U(40), ..._lg(18), ..._iAnd,
+      0x04, 0x40,
+        ..._lg(23), ..._lg(13), ..._ic(2), ..._iShl, ..._iAdd, ..._lt(17), ..._vLoad(0), ..._ls(30), ..._lg(17), ..._vLoad(16), ..._ls(31),
+        ..._lg(22), ..._lg(13), ..._ic(3), ..._iShrU, ..._ic(11), ..._iShl, ..._iAdd, ..._ls(17),
+        ..._ic(0), ..._ls(14),
+        0x02, 0x40, 0x03, 0x40,
+          ..._lg(14), ..._ic(256), ..._iGeS, 0x0d, 1,
+          ...[0, 1, 2, 3].flatMap(j => [
+            ...madd([..._lg(6), ..._lg(14), ..._iAdd, ..._vSplat32(j * 4), ..._lt(29)], [..._lg(17), ..._vLoad(j * 32)], _lg(30)), ..._ls(30),
+            ...madd(_lg(29), [..._lg(17), ..._vLoad(j * 32 + 16)], _lg(31)), ..._ls(31),
+          ]),
+          ..._lg(17), ..._ic(128), ..._iAdd, ..._ls(17),
+          ..._lg(14), ..._ic(16), ..._iAdd, ..._ls(14),
+          0x0c, 0,
+        0x0b, 0x0b,
+        ..._lg(7), ..._lg(13), ..._ic(2), ..._iShl, ..._iAdd, ..._lt(17), ..._lg(30), ..._vStore(0), ..._lg(17), ..._lg(31), ..._vStore(16),
+      0x0b,
+      ..._lg(13), ..._ic(8), ..._iAdd, ..._ls(13),
+      0x0c, 0,
+    0x0b, 0x0b,
+    // 4. Valid-move argmax
+    ..._lg(2), ..._i32Load(28), ..._ls(11), // pMoveTypes
+    ..._lg(2), ..._i32Load(32), ..._ls(12), // pMoveFlags
+    ..._ic(-1), ..._ls(19),
+    ..._fc(-Infinity), ..._ls(25),
+    ..._ic(0), ..._ls(13),
+    0x02, 0x40, 0x03, 0x40,
+      ..._lg(13), ..._lg(20), ..._iGeS, 0x0d, 1,
+      ..._lg(11), ..._lg(13), ..._iAdd, ..._i32Load8U(0), ..._ls(18),
+      ..._lg(4), ..._ic(32), ..._iAdd, ..._lg(18), ..._iAdd, ..._i32Load8U(0),
+      0x04, 0x40,
+        ..._lg(12), ..._lg(13), ..._iAdd, ..._i32Load8U(0), ..._lt(15), ..._ic(2), ..._iAnd, ..._iEqz,
+        0x04, 0x40,
+          ..._lg(15), ..._ic(1), ..._iAnd, ..._iEqz, ..._lg(3), ..._iOr,
+          0x04, 0x40,
+            ..._lg(7), ..._lg(13), ..._ic(2), ..._iShl, ..._iAdd, ..._f32Load(0), ..._ls(26),
+            ..._lg(19), ..._ic(-1), ..._iEq, ..._lg(26), ..._lg(25), ..._fGt, ..._iOr,
+            0x04, 0x40,
+              ..._lg(26), ..._ls(25),
+              ..._lg(13), ..._ls(19),
+            0x0b,
+          0x0b,
+        0x0b,
+      0x0b,
+      ..._lg(13), ..._ic(1), ..._iAdd, ..._ls(13),
+      0x0c, 0,
+    0x0b, 0x0b,
+    ..._lg(19), 0x0b
+  ];
+
+  // fn6 (exported): arc_eager_run(T, pX64, pCached02, pCfg)
+  // Runs ENTIRE ArcEager transition loop + lazy f3..f7 + writeback inside ONE WASM call!
+  // Params: 0:T, 1:pX64, 2:pCached02, 3:pCfg
+  // i32 (4..32): 4:pScratch, 5:pSent, 6:pHeads, 7:pDepCls, 8:pStack, 9:pRebuf, 10:pUnsh,
+  //              11:pLHead, 12:pRHead, 13:pArcNext, 14:pArcChild, 15:pArcLbl,
+  //              16:sp, 17:rp, 18:bi, 19:arcN, 20:guard, 21:maxSteps, 22:i,
+  //              23:bLen, 24:b0, 25:b1, 26:s0, 27:s1, 28:s2, 29:bestClass, 30:mv, 31:pMoveTypes, 32:tmp
+  const type6 = [0x60, 4, W_I32, W_I32, W_I32, W_I32, 0];
+  const fn6 = [
+    ..._wVec([[29, W_I32]]),
+    ..._lg(0), ..._ic(0), ..._iLeS, 0x04, 0x40, 0x0f, 0x0b,
+    ..._lg(3), ..._i32Load(44), ..._ls(4),
+    ..._lg(3), ..._i32Load(48), ..._ls(5),
+    ..._lg(3), ..._i32Load(52), ..._ls(6),
+    ..._lg(3), ..._i32Load(56), ..._ls(7),
+    ..._lg(3), ..._i32Load(28), ..._ls(31),
+    // maxSteps = T * 8 + 64
+    ..._lg(0), ..._ic(3), ..._iShl, ..._ic(64), ..._iAdd, ..._ls(21),
+    // Slice pDyn layout: stack[(T+8)*4], rebuf[(T+8)*4], unsh[((T+7)&~7)], lHead[T*4], rHead[T*4], arcNext/Child/Lbl[maxSteps*4]
+    ..._lg(3), ..._i32Load(60), ..._lt(8),
+    ..._lg(0), ..._ic(8), ..._iAdd, ..._ic(2), ..._iShl, ..._iAdd, ..._lt(9),
+    ..._lg(0), ..._ic(8), ..._iAdd, ..._ic(2), ..._iShl, ..._iAdd, ..._lt(10),
+    ..._lg(0), ..._ic(7), ..._iAdd, ..._ic(-8), ..._iAnd, ..._iAdd, ..._lt(11),
+    ..._lg(0), ..._ic(2), ..._iShl, ..._iAdd, ..._lt(12),
+    ..._lg(0), ..._ic(2), ..._iShl, ..._iAdd, ..._lt(13),
+    ..._lg(21), ..._ic(2), ..._iShl, ..._iAdd, ..._lt(14),
+    ..._lg(21), ..._ic(2), ..._iShl, ..._iAdd, ..._ls(15),
+    // Zero computed37[0..5*T-1]
+    ..._lg(3), ..._i32Load(4), ..._ls(32),
+    ..._lg(0), ..._ic(5), ..._iMul, ..._ls(23),
+    ..._ic(0), ..._ls(22),
+    0x02, 0x40, 0x03, 0x40,
+      ..._lg(22), ..._lg(23), ..._iGeS, 0x0d, 1,
+      ..._lg(32), ..._lg(22), ..._iAdd, ..._ic(0), ..._i32Store8(0),
+      ..._lg(22), ..._ic(1), ..._iAdd, ..._ls(22),
+      0x0c, 0,
+    0x0b, 0x0b,
+    // Init heads/lHead/rHead = -1, unsh = 0
+    ..._ic(0), ..._ls(22),
+    0x02, 0x40, 0x03, 0x40,
+      ..._lg(22), ..._lg(0), ..._iGeS, 0x0d, 1,
+      ..._lg(6), ..._lg(22), ..._ic(2), ..._iShl, ..._iAdd, ..._ic(-1), ..._i32Store(0),
+      ..._lg(11), ..._lg(22), ..._ic(2), ..._iShl, ..._iAdd, ..._ic(-1), ..._i32Store(0),
+      ..._lg(12), ..._lg(22), ..._ic(2), ..._iShl, ..._iAdd, ..._ic(-1), ..._i32Store(0),
+      ..._lg(10), ..._lg(22), ..._iAdd, ..._ic(0), ..._i32Store8(0),
+      ..._lg(22), ..._ic(1), ..._iAdd, ..._ls(22),
+      0x0c, 0,
+    0x0b, 0x0b,
+    // State counters
+    ..._ic(0), ..._ls(16), ..._ic(0), ..._ls(17), ..._ic(0), ..._ls(18), ..._ic(0), ..._ls(19), ..._ic(0), ..._ls(20),
+    // Main ArcEager loop
+    0x02, 0x40, 0x03, 0x40,
+      // break if !(sp > 0 || bi < T || rp > 0) || guard >= maxSteps
+      ..._lg(16), ..._ic(0), ..._iGtS,
+      ..._lg(18), ..._lg(0), ..._iLtS, ..._iOr,
+      ..._lg(17), ..._ic(0), ..._iGtS, ..._iOr,
+      ..._iEqz,
+      ..._lg(20), ..._lg(21), ..._iGeS, ..._iOr,
+      0x0d, 1,
+      ..._lg(20), ..._ic(1), ..._iAdd, ..._ls(20),
+      // bLen = (T - bi) + rp
+      ..._lg(0), ..._lg(18), ..._iSub, ..._lg(17), ..._iAdd, ..._ls(23),
+      // b0 = rp > 0 ? rebuf[rp-1] : (bi < T ? bi : -1)
+      ..._lg(17), ..._ic(0), ..._iGtS,
+      0x04, 0x40, ..._lg(9), ..._lg(17), ..._ic(1), ..._iSub, ..._ic(2), ..._iShl, ..._iAdd, ..._i32Load(0), ..._ls(24),
+      0x05,
+        ..._lg(18), ..._lg(0), ..._iLtS,
+        0x04, 0x40, ..._lg(18), ..._ls(24), 0x05, ..._ic(-1), ..._ls(24), 0x0b,
+      0x0b,
+      // b1 = rp > 1 ? rebuf[rp-2] : (rp == 1 ? (bi < T ? bi : -1) : (bi + 1 < T ? bi + 1 : -1))
+      ..._lg(17), ..._ic(1), ..._iGtS,
+      0x04, 0x40, ..._lg(9), ..._lg(17), ..._ic(2), ..._iSub, ..._ic(2), ..._iShl, ..._iAdd, ..._i32Load(0), ..._ls(25),
+      0x05,
+        ..._lg(17), ..._ic(1), ..._iEq,
+        0x04, 0x40,
+          ..._lg(18), ..._lg(0), ..._iLtS, 0x04, 0x40, ..._lg(18), ..._ls(25), 0x05, ..._ic(-1), ..._ls(25), 0x0b,
+        0x05,
+          ..._lg(18), ..._ic(1), ..._iAdd, ..._lt(32), ..._lg(0), ..._iLtS, 0x04, 0x40, ..._lg(32), ..._ls(25), 0x05, ..._ic(-1), ..._ls(25), 0x0b,
+        0x0b,
+      0x0b,
+      // s0, s1, s2
+      ..._lg(16), ..._ic(0), ..._iGtS, 0x04, 0x40, ..._lg(8), ..._lg(16), ..._ic(1), ..._iSub, ..._ic(2), ..._iShl, ..._iAdd, ..._i32Load(0), ..._ls(26), 0x05, ..._ic(-1), ..._ls(26), 0x0b,
+      ..._lg(16), ..._ic(1), ..._iGtS, 0x04, 0x40, ..._lg(8), ..._lg(16), ..._ic(2), ..._iSub, ..._ic(2), ..._iShl, ..._iAdd, ..._i32Load(0), ..._ls(27), 0x05, ..._ic(-1), ..._ls(27), 0x0b,
+      ..._lg(16), ..._ic(2), ..._iGtS, 0x04, 0x40, ..._lg(8), ..._lg(16), ..._ic(3), ..._iSub, ..._ic(2), ..._iShl, ..._iAdd, ..._i32Load(0), ..._ls(28), 0x05, ..._ic(-1), ..._ls(28), 0x0b,
+      // validMT[0] = (sp == 0) ? 1 : (bLen < 2 || (b0 >= 0 && (sent[b0] == 1 || unsh[b0] != 0))) ? 0 : 1
+      ..._lg(16), ..._iEqz,
+      0x04, 0x40, ..._lg(4), ..._ic(1), ..._i32Store8(32),
+      0x05,
+        ..._lg(23), ..._ic(2), ..._iLtS,
+        0x04, 0x40, ..._lg(4), ..._ic(0), ..._i32Store8(32),
+        0x05,
+          ..._lg(24), ..._ic(0), ..._iGeS,
+          0x04, 0x40,
+            ..._lg(5), ..._lg(24), ..._iAdd, ..._i32Load8U(0), ..._ic(1), ..._iEq,
+            ..._lg(10), ..._lg(24), ..._iAdd, ..._i32Load8U(0), ..._ic(0), ..._iNe, ..._iOr,
+            0x04, 0x40, ..._lg(4), ..._ic(0), ..._i32Store8(32),
+            0x05, ..._lg(4), ..._ic(1), ..._i32Store8(32), 0x0b,
+          0x05, ..._lg(4), ..._ic(1), ..._i32Store8(32), 0x0b,
+        0x0b,
+      0x0b,
+      // validMT[1] = (sp == 0) ? 0 : (bLen == 0) ? 1 : (sp == 1 && b0 >= 0 && sent[b0] == 2) ? 0 : 1
+      ..._lg(16), ..._iEqz,
+      0x04, 0x40, ..._lg(4), ..._ic(0), ..._i32Store8(33),
+      0x05,
+        ..._lg(23), ..._iEqz,
+        0x04, 0x40, ..._lg(4), ..._ic(1), ..._i32Store8(33),
+        0x05,
+          ..._lg(16), ..._ic(1), ..._iEq, ..._lg(24), ..._ic(0), ..._iGeS, ..._iAnd,
+          0x04, 0x40,
+            ..._lg(5), ..._lg(24), ..._iAdd, ..._i32Load8U(0), ..._ic(2), ..._iEq,
+            0x04, 0x40, ..._lg(4), ..._ic(0), ..._i32Store8(33),
+            0x05, ..._lg(4), ..._ic(1), ..._i32Store8(33), 0x0b,
+          0x05, ..._lg(4), ..._ic(1), ..._i32Store8(33), 0x0b,
+        0x0b,
+      0x0b,
+      // validMT[2] = validMT[3] = (sp == 0 || bLen == 0 || (b0 >= 0 && sent[b0] == 1)) ? 0 : 1
+      ..._lg(16), ..._iEqz, ..._lg(23), ..._iEqz, ..._iOr,
+      0x04, 0x40, ..._ic(0), ..._ls(32),
+      0x05,
+        ..._lg(24), ..._ic(0), ..._iGeS,
+        0x04, 0x40,
+          ..._lg(5), ..._lg(24), ..._iAdd, ..._i32Load8U(0), ..._ic(1), ..._iEq,
+          0x04, 0x40, ..._ic(0), ..._ls(32), 0x05, ..._ic(1), ..._ls(32), 0x0b,
+        0x05, ..._ic(1), ..._ls(32), 0x0b,
+      0x0b,
+      ..._lg(4), ..._lg(32), ..._i32Store8(34),
+      ..._lg(4), ..._lg(32), ..._i32Store8(35),
+      // validMT[4] = (bLen < 2 || b1 != b0 + 1 || (b1 >= 0 && sent[b1] != 0)) ? 0 : 1
+      ..._lg(23), ..._ic(2), ..._iLtS, ..._lg(25), ..._lg(24), ..._ic(1), ..._iAdd, ..._iNe, ..._iOr,
+      0x04, 0x40, ..._lg(4), ..._ic(0), ..._i32Store8(36),
+      0x05,
+        ..._lg(25), ..._ic(0), ..._iGeS,
+        0x04, 0x40,
+          ..._lg(5), ..._lg(25), ..._iAdd, ..._i32Load8U(0), ..._ic(0), ..._iNe,
+          0x04, 0x40, ..._lg(4), ..._ic(0), ..._i32Store8(36),
+          0x05, ..._lg(4), ..._ic(1), ..._i32Store8(36), 0x0b,
+        0x05, ..._lg(4), ..._ic(1), ..._i32Store8(36), 0x0b,
+      0x0b,
+      // Write ctxIds[0..7] at pScratch+0..28
+      ..._lg(4), ..._lg(24), ..._i32Store(0),
+      ..._lg(4), ..._lg(25), ..._i32Store(4),
+      ..._lg(4), ..._lg(26), ..._i32Store(8),
+      ..._lg(4), ..._lg(27), ..._i32Store(12),
+      ..._lg(4), ..._lg(28), ..._i32Store(16),
+      ..._lg(4), ..._lg(11), ..._lg(24), ..._lg(0), ..._lg(13), ..._lg(14), ..._call(3), ..._i32Store(20),
+      ..._lg(4), ..._lg(11), ..._lg(26), ..._lg(0), ..._lg(13), ..._lg(14), ..._call(3), ..._i32Store(24),
+      ..._lg(4), ..._lg(12), ..._lg(26), ..._lg(0), ..._lg(13), ..._lg(14), ..._call(3), ..._i32Store(28),
+      // Call fn5 parser_step_lazy(pX64, pCached02, pCfg, s0 == b0 - 1)
+      ..._lg(1), ..._lg(2), ..._lg(3), ..._lg(26), ..._lg(24), ..._ic(1), ..._iSub, ..._iEq,
+      ..._call(5), ..._lt(29), ..._ic(0), ..._iLtS, 0x0d, 1,
+      // Apply transition mv = moveTypes[bestClass]
+      ..._lg(31), ..._lg(29), ..._iAdd, ..._i32Load8U(0), ..._lt(30), ..._iEqz,
+      0x04, 0x40,
+        // mv == 0: SHIFT
+        ..._lg(8), ..._lg(16), ..._ic(2), ..._iShl, ..._iAdd,
+        ..._lg(17), ..._ic(0), ..._iGtS,
+        0x04, W_I32, ..._lg(17), ..._ic(1), ..._iSub, ..._lt(17), ..._ic(2), ..._iShl, ..._lg(9), ..._iAdd, ..._i32Load(0),
+        0x05, ..._lg(18), ..._lg(18), ..._ic(1), ..._iAdd, ..._ls(18),
+        0x0b,
+        ..._i32Store(0),
+        ..._lg(16), ..._ic(1), ..._iAdd, ..._ls(16),
+      0x05,
+        ..._lg(30), ..._ic(1), ..._iEq,
+        0x04, 0x40,
+          // mv == 1: REDUCE / UNSHIFT
+          ..._lg(6), ..._lg(26), ..._ic(2), ..._iShl, ..._iAdd, ..._i32Load(0), ..._ic(0), ..._iGeS,
+          ..._lg(16), ..._ic(1), ..._iEq, ..._iOr,
+          0x04, 0x40,
+            ..._lg(16), ..._ic(1), ..._iSub, ..._ls(16),
+          0x05,
+            ..._lg(16), ..._ic(1), ..._iSub, ..._lt(16), ..._ic(2), ..._iShl, ..._lg(8), ..._iAdd, ..._i32Load(0), ..._ls(32),
+            ..._lg(10), ..._lg(32), ..._iAdd, ..._ic(1), ..._i32Store8(0),
+            ..._lg(9), ..._lg(17), ..._ic(2), ..._iShl, ..._iAdd, ..._lg(32), ..._i32Store(0),
+            ..._lg(17), ..._ic(1), ..._iAdd, ..._ls(17),
+          0x0b,
+        0x05,
+          ..._lg(30), ..._ic(2), ..._iEq,
+          0x04, 0x40,
+            // mv == 2: LEFT (b0 -> s0)
+            ..._lg(24), ..._lg(26), ..._lg(29), ..._lg(6), ..._lg(11), ..._lg(12), ..._lg(13), ..._lg(14), ..._lg(15), ..._lg(19),
+            ..._call(4), ..._ls(19),
+            ..._lg(24), ..._ic(0), ..._iGeS,
+            0x04, 0x40, ..._lg(10), ..._lg(24), ..._iAdd, ..._ic(0), ..._i32Store8(0), 0x0b,
+            ..._lg(16), ..._ic(1), ..._iSub, ..._ls(16),
+          0x05,
+            ..._lg(30), ..._ic(3), ..._iEq,
+            0x04, 0x40,
+              // mv == 3: RIGHT (s0 -> b0) + SHIFT
+              ..._lg(26), ..._lg(24), ..._lg(29), ..._lg(6), ..._lg(11), ..._lg(12), ..._lg(13), ..._lg(14), ..._lg(15), ..._lg(19),
+              ..._call(4), ..._ls(19),
+              ..._lg(8), ..._lg(16), ..._ic(2), ..._iShl, ..._iAdd,
+              ..._lg(17), ..._ic(0), ..._iGtS,
+              0x04, W_I32, ..._lg(17), ..._ic(1), ..._iSub, ..._lt(17), ..._ic(2), ..._iShl, ..._lg(9), ..._iAdd, ..._i32Load(0),
+              0x05, ..._lg(18), ..._lg(18), ..._ic(1), ..._iAdd, ..._ls(18),
+              0x0b,
+              ..._i32Store(0),
+              ..._lg(16), ..._ic(1), ..._iAdd, ..._ls(16),
+            0x05,
+              // mv == 4: BREAK -> sent[b1] = 1
+              ..._lg(5), ..._lg(25), ..._iAdd, ..._ic(1), ..._i32Store8(0),
+            0x0b,
+          0x0b,
+        0x0b,
+      0x0b,
+      0x0c, 0,
+    0x0b, 0x0b,
+    // Finalize heads[0..T-1] = i, depCls[0..T-1] = -1
+    ..._ic(0), ..._ls(22),
+    0x02, 0x40, 0x03, 0x40,
+      ..._lg(22), ..._lg(0), ..._iGeS, 0x0d, 1,
+      ..._lg(6), ..._lg(22), ..._ic(2), ..._iShl, ..._iAdd, ..._lg(22), ..._i32Store(0),
+      ..._lg(7), ..._lg(22), ..._ic(2), ..._iShl, ..._iAdd, ..._ic(-1), ..._i32Store(0),
+      ..._lg(22), ..._ic(1), ..._iAdd, ..._ls(22),
+      0x0c, 0,
+    0x0b, 0x0b,
+    // Write live arcs from lHead & rHead -> heads[c] = h, depCls[c] = arcLbl[idx]
+    ..._ic(0), ..._ls(22),
+    0x02, 0x40, 0x03, 0x40,
+      ..._lg(22), ..._lg(0), ..._iGeS, 0x0d, 1,
+      // Walk lHead[h]
+      ..._lg(11), ..._lg(22), ..._ic(2), ..._iShl, ..._iAdd, ..._i32Load(0), ..._ls(23),
+      0x02, 0x40, 0x03, 0x40,
+        ..._lg(23), ..._ic(-1), ..._iEq, 0x0d, 1,
+        ..._lg(14), ..._lg(23), ..._ic(2), ..._iShl, ..._iAdd, ..._i32Load(0), ..._lt(32), ..._ic(-1), ..._iNe,
+        0x04, 0x40,
+          ..._lg(6), ..._lg(32), ..._ic(2), ..._iShl, ..._iAdd, ..._lg(22), ..._i32Store(0),
+          ..._lg(7), ..._lg(32), ..._ic(2), ..._iShl, ..._iAdd, ..._lg(15), ..._lg(23), ..._ic(2), ..._iShl, ..._iAdd, ..._i32Load(0), ..._i32Store(0),
+        0x0b,
+        ..._lg(13), ..._lg(23), ..._ic(2), ..._iShl, ..._iAdd, ..._i32Load(0), ..._ls(23),
+        0x0c, 0,
+      0x0b, 0x0b,
+      // Walk rHead[h]
+      ..._lg(12), ..._lg(22), ..._ic(2), ..._iShl, ..._iAdd, ..._i32Load(0), ..._ls(23),
+      0x02, 0x40, 0x03, 0x40,
+        ..._lg(23), ..._ic(-1), ..._iEq, 0x0d, 1,
+        ..._lg(14), ..._lg(23), ..._ic(2), ..._iShl, ..._iAdd, ..._i32Load(0), ..._lt(32), ..._ic(-1), ..._iNe,
+        0x04, 0x40,
+          ..._lg(6), ..._lg(32), ..._ic(2), ..._iShl, ..._iAdd, ..._lg(22), ..._i32Store(0),
+          ..._lg(7), ..._lg(32), ..._ic(2), ..._iShl, ..._iAdd, ..._lg(15), ..._lg(23), ..._ic(2), ..._iShl, ..._iAdd, ..._i32Load(0), ..._i32Store(0),
+        0x0b,
+        ..._lg(13), ..._lg(23), ..._ic(2), ..._iShl, ..._iAdd, ..._i32Load(0), ..._ls(23),
+        0x0c, 0,
+      0x0b, 0x0b,
+      ..._lg(22), ..._ic(1), ..._iAdd, ..._ls(22),
+      0x0c, 0,
+    0x0b, 0x0b,
+    // Enforce depCls[i] = -1 if heads[i] == i
+    ..._ic(0), ..._ls(22),
+    0x02, 0x40, 0x03, 0x40,
+      ..._lg(22), ..._lg(0), ..._iGeS, 0x0d, 1,
+      ..._lg(6), ..._lg(22), ..._ic(2), ..._iShl, ..._iAdd, ..._i32Load(0), ..._lg(22), ..._iEq,
+      0x04, 0x40, ..._lg(7), ..._lg(22), ..._ic(2), ..._iShl, ..._iAdd, ..._ic(-1), ..._i32Store(0), 0x0b,
+      ..._lg(22), ..._ic(1), ..._iAdd, ..._ls(22),
+      0x0c, 0,
+    0x0b, 0x0b, 0x0b
+  ];
+
+  // fn7 (exported): murmur64a_mem(ptr, len, outPtr) — native WASM i64 MurmurHash64A (seed=1)
+  // Params: 0:ptr, 1:len, 2:outPtr
+  // i32 (3..6): 3:nblocks, 4:i, 5:tail, 6:rem
+  // i64 (7..9): 7:h, 8:k, 9:m
+  const type7 = [0x60, 3, W_I32, W_I32, W_I32, 0];
+  const fn7 = [
+    ..._wVec([[4, W_I32], [3, W_I64]]),
+    ..._lc(M64A), ..._ls(9),
+    ..._lc(1n), ..._lg(1), ..._lExtU, ..._lg(9), ..._lMul, ..._lXor, ..._ls(7),
+    ..._lg(1), ..._ic(3), ..._iShrU, ..._ls(3),
+    ..._ic(0), ..._ls(4),
+    0x02, 0x40, 0x03, 0x40,
+      ..._lg(4), ..._lg(3), ..._iGeS, 0x0d, 1,
+      ..._lg(0), ..._lg(4), ..._ic(3), ..._iShl, ..._iAdd, ..._i64Load(0, 0),
+      ..._lg(9), ..._lMul, ..._lt(8), ..._lg(8), ..._lc(47n), ..._lShrU, ..._lXor, ..._lg(9), ..._lMul,
+      ..._lg(7), ..._lXor, ..._lg(9), ..._lMul, ..._ls(7),
+      ..._lg(4), ..._ic(1), ..._iAdd, ..._ls(4),
+      0x0c, 0,
+    0x0b, 0x0b,
+    ..._lg(1), ..._ic(7), ..._iAnd, ..._lt(6), ..._ic(0), ..._iGtS,
+    0x04, 0x40,
+      ..._lg(0), ..._lg(3), ..._ic(3), ..._iShl, ..._iAdd, ..._ls(5),
+      ..._lg(6), ..._ic(1), ..._iSub, ..._ls(4),
+      0x02, 0x40, 0x03, 0x40,
+        ..._lg(4), ..._ic(0), ..._iLtS, 0x0d, 1,
+        ..._lg(7),
+        ..._lg(5), ..._lg(4), ..._iAdd, ..._i32Load8U(0), ..._lExtU,
+        ..._lg(4), ..._ic(3), ..._iShl, ..._lExtU, ..._lShl,
+        ..._lXor, ..._ls(7),
+        ..._lg(4), ..._ic(1), ..._iSub, ..._ls(4),
+        0x0c, 0,
+      0x0b, 0x0b,
+      ..._lg(7), ..._lg(9), ..._lMul, ..._ls(7),
+    0x0b,
+    ..._lg(7), ..._lg(7), ..._lc(47n), ..._lShrU, ..._lXor, ..._lg(9), ..._lMul, ..._lt(7),
+    ..._lg(7), ..._lc(47n), ..._lShrU, ..._lXor, ..._ls(7),
+    ..._lg(2), ..._lg(7), ..._i64Store(2, 0),
+    0x0b
+  ];
+
+  // fn8 (exported): murmur3_u64_mem(idPtr, seed, outPtr) — native WASM i64 MurmurHash3_x86_128_uint64
+  // Params: 0:idPtr, 1:seed, 2:outPtr; i64 (3..5): 3:h1, 4:h2, 5:s
+  const fn8 = [
+    ..._wVec([[3, W_I64]]),
+    ..._lg(1), ..._lExtU, ..._ls(5),
+    ..._lg(0), ..._i64Load(2, 0), ..._lc(C1_M3), ..._lMul,
+    ..._lc(31n), ..._lRotl,
+    ..._lc(C2_M3), ..._lMul,
+    ..._lg(5), ..._lXor, ..._lc(8n), ..._lXor, ..._ls(3),
+    ..._lg(5), ..._lc(8n), ..._lXor, ..._ls(4),
+    ..._lg(3), ..._lg(4), ..._lAdd, ..._ls(3),
+    ..._lg(4), ..._lg(3), ..._lAdd, ..._ls(4),
+    ..._lg(3), ..._lg(3), ..._lc(33n), ..._lShrU, ..._lXor, ..._lc(F1_M3), ..._lMul, ..._lt(3),
+    ..._lg(3), ..._lc(33n), ..._lShrU, ..._lXor, ..._lc(F2_M3), ..._lMul, ..._lt(3),
+    ..._lg(3), ..._lc(33n), ..._lShrU, ..._lXor, ..._ls(3),
+    ..._lg(4), ..._lg(4), ..._lc(33n), ..._lShrU, ..._lXor, ..._lc(F1_M3), ..._lMul, ..._lt(4),
+    ..._lg(4), ..._lc(33n), ..._lShrU, ..._lXor, ..._lc(F2_M3), ..._lMul, ..._lt(4),
+    ..._lg(4), ..._lc(33n), ..._lShrU, ..._lXor, ..._ls(4),
+    ..._lg(3), ..._lg(4), ..._lAdd, ..._ls(3),
+    ..._lg(4), ..._lg(3), ..._lAdd, ..._ls(4),
+    ..._lg(2), ..._lg(3), ..._i64Store(2, 0),
+    ..._lg(2), ..._lg(4), ..._i64Store(2, 8),
+    0x0b
+  ];
+
+  const bytes = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ..._wSec(1, _wVec([type0, type1, type2, type3, type4, type5, type6, type7])),
+    ..._wSec(2, _wVec([[..._wStr('env'), ..._wStr('memory'), 0x02, 0x00, ...lebU(128)]])),
+    ..._wSec(3, _wVec([[0], [1], [2], [3], [4], [5], [6], [7], [7]])),
+    ..._wSec(7, _wVec([
+      [..._wStr('gemm_packed_4x8'), 0x00, 0],
+      [..._wStr('gemm_maxout3_4x8_indexed'), 0x00, 1],
+      [..._wStr('layernorm_residual_96_indexed'), 0x00, 2],
+      [..._wStr('arc_eager_run'), 0x00, 6],
+      [..._wStr('murmur64a_mem'), 0x00, 7],
+      [..._wStr('murmur3_u64_mem'), 0x00, 8],
+    ])),
+    ..._wSec(10, _wVec([
+      [...lebU(fn0.length), ...fn0],
+      [...lebU(fn1.length), ...fn1],
+      [...lebU(fn2.length), ...fn2],
+      [...lebU(fn3.length), ...fn3],
+      [...lebU(fn4.length), ...fn4],
+      [...lebU(fn5.length), ...fn5],
+      [...lebU(fn6.length), ...fn6],
+      [...lebU(fn7.length), ...fn7],
+      [...lebU(fn8.length), ...fn8],
+    ]))
+  ]);
+  _wasmKernelCache[key] = bytes;
+  return bytes;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Weight Packing, .erac Pre-packed Binary Cache & Runtime Instantiation      */
+/* -------------------------------------------------------------------------- */
+
+function packW8(W, N, K) {
+  const N8 = (N + 7) & ~7;
+  const out = new Float32Array(N8 * K);
+  for (let nb = 0; nb < N8; nb += 8) {
+    const pB = (nb >> 3) * K * 8;
+    for (let k = 0; k < K; k++) {
+      const dst = pB + k * 8;
+      for (let j = 0; j < 8; j++) {
+        const n = nb + j;
+        out[dst + j] = n < N ? W[n * K + k] : 0;
+      }
+    }
+  }
+  return out;
+}
+
+function packMaxout3W8(W, b, nO, K) {
+  const outW = new Float32Array(nO * 3 * K);
+  const outB = new Float32Array(nO * 3);
+  for (let ob = 0; ob < nO; ob += 8) {
+    for (let p = 0; p < 3; p++) {
+      const pi = (ob >> 3) * 3 + p;
+      const bDst = pi * 8;
+      for (let j = 0; j < 8; j++) outB[bDst + j] = b[(ob + j) * 3 + p];
+      const wDstBase = pi * K * 8;
+      for (let k = 0; k < K; k++) {
+        const wDst = wDstBase + k * 8;
+        for (let j = 0; j < 8; j++) outW[wDst + j] = W[((ob + j) * 3 + p) * K + k];
+      }
+    }
+  }
+  return { outW, outB };
+}
 
 function decodeTensor(blobView, blobOffset, ref) {
   const byteStart = blobOffset + ref.offset;
@@ -291,6 +1301,68 @@ function compileAttributeRuler(rules) {
   }));
 }
 
+function compileIndexedAttributeRuler(rawRules) {
+  const compiled = compileAttributeRuler(rawRules).map(r => ({
+    ...r,
+    parsedMorph: r.attrs.MORPH !== undefined ? parseMorphString(r.attrs.MORPH) : null
+  }));
+  // Split into ordered stages separated by any multi-token rule to preserve 100% exact rule order
+  const stages = [];
+  let curSingles = [];
+  const flushSingles = () => {
+    if (!curSingles.length) return;
+    const byTag = new Map(), byPos = new Map(), fallback = [];
+    let tagCount = 0, posCount = 0;
+    for (const { rIdx, rule } of curSingles) {
+      if (rule.patterns.every(p => p[0].some(c => c.k === 'TAG' && c.op === 'EQ'))) tagCount++;
+      else if (rule.patterns.every(p => p[0].some(c => c.k === 'POS' && c.op === 'EQ'))) posCount++;
+    }
+    const indexKey = tagCount >= posCount && tagCount > 0 ? 'TAG' : (posCount > 0 ? 'POS' : null);
+    const bucketMap = indexKey === 'TAG' ? byTag : byPos;
+    let mutatesKey = false;
+    for (const { rIdx, rule } of curSingles) {
+      if (indexKey && rule.attrs[indexKey] !== undefined) mutatesKey = true;
+      if (indexKey && rule.patterns.every(p => p[0].some(c => c.k === indexKey && c.op === 'EQ'))) {
+        for (let p = 0; p < rule.patterns.length; p++) {
+          const pat = rule.patterns[p];
+          const eqCheck = pat[0].find(c => c.k === indexKey && c.op === 'EQ');
+          const keyVal = eqCheck.val;
+          let list = bucketMap.get(keyVal);
+          if (!list) { list = []; bucketMap.set(keyVal, list); }
+          list.push({
+            rIdx,
+            checks: pat[0].filter(c => !(c.k === indexKey && c.op === 'EQ')),
+            attrs: rule.attrs,
+            parsedMorph: rule.parsedMorph
+          });
+        }
+      } else {
+        for (let p = 0; p < rule.patterns.length; p++) {
+          fallback.push({
+            rIdx,
+            checks: rule.patterns[p][0],
+            attrs: rule.attrs,
+            parsedMorph: rule.parsedMorph
+          });
+        }
+      }
+    }
+    stages.push({ kind: 'single', indexKey, bucketMap, fallback, mutatesKey });
+    curSingles = [];
+  };
+  for (let rIdx = 0; rIdx < compiled.length; rIdx++) {
+    const rule = compiled[rIdx];
+    if (rule.patterns.some(p => p.length > 1)) {
+      flushSingles();
+      stages.push({ kind: 'multi', rule });
+    } else {
+      curSingles.push({ rIdx, rule });
+    }
+  }
+  flushSingles();
+  return stages;
+}
+
 function parseMove(name) {
   if (name === 'S') return { move: 0, label: '' };
   if (name === 'D') return { move: 1, label: '' };
@@ -301,7 +1373,396 @@ function parseMove(name) {
   return { move, label };
 }
 
-function loadModelFromRawBytes(rawBytes) {
+function packFromRawHeaderAndBlobs(header, decode, options = {}) {
+  const t2v = header.tok2vec;
+  const tg = header.tagger;
+  const p = header.parser;
+  const chunks = [];
+  const layout = {};
+  let off = 0;
+  const add = (key, arr) => {
+    off = (off + 15) & ~15;
+    layout[key] = off;
+    chunks.push({ off, arr });
+    off += arr.length;
+  };
+
+  // Decode embeddings 0..3 into packed buffer; pre-bake 4 (SPACY) & 5 (IS_SPACE) into init_base_0..3!
+  const embedsDecoded = t2v.embeds.map(e => ({
+    column: e.column, nV: e.nV, nO: e.nO, seed: e.seed >>> 0, E: decode(e.E)
+  }));
+  for (let i = 0; i < 4; i++) add(`emb_${i}`, embedsDecoded[i].E);
+
+  const Winit = decode(t2v.init.maxout.W);
+  const bInit = decode(t2v.init.maxout.b);
+  for (let c = 0; c < 4; c++) {
+    const Wc = new Float32Array(288 * 96);
+    for (let q = 0; q < 288; q++) {
+      Wc.set(Winit.subarray(q * 576 + c * 96, q * 576 + (c + 1) * 96), q * 96);
+    }
+    add(`init_Wcol_${c}`, packW8(Wc, 288, 96));
+  }
+  const hashes = new Uint32Array(4);
+  const getE = (emb, bit) => {
+    murmurHash3_x86_128_uint64(bit ? 1n : 0n, emb.seed, hashes, 0);
+    const out = new Float32Array(96);
+    const r0 = (hashes[0] % emb.nV) * 96, r1 = (hashes[1] % emb.nV) * 96;
+    const r2 = (hashes[2] % emb.nV) * 96, r3 = (hashes[3] % emb.nV) * 96;
+    for (let j = 0; j < 96; j++) out[j] = emb.E[r0 + j] + emb.E[r1 + j] + emb.E[r2 + j] + emb.E[r3 + j];
+    return out;
+  };
+  const e4 = [getE(embedsDecoded[4], 0), getE(embedsDecoded[4], 1)];
+  const e5 = [getE(embedsDecoded[5], 0), getE(embedsDecoded[5], 1)];
+  for (let s = 0; s < 2; s++) {
+    for (let sp = 0; sp < 2; sp++) {
+      const base = new Float32Array(288);
+      for (let q = 0; q < 288; q++) {
+        let acc = bInit[q];
+        const w4 = q * 576 + 4 * 96, w5 = q * 576 + 5 * 96;
+        for (let k = 0; k < 96; k++) acc += e4[s][k] * Winit[w4 + k] + e5[sp][k] * Winit[w5 + k];
+        base[q] = acc;
+      }
+      add(`init_base_${s * 2 + sp}`, base);
+    }
+  }
+  add('init_ln_G', decode(t2v.init.ln.G));
+  add('init_ln_b', decode(t2v.init.ln.b));
+
+  for (let l = 0; l < t2v.layers.length; l++) {
+    const layer = t2v.layers[l];
+    const pk = packMaxout3W8(decode(layer.maxout.W), decode(layer.maxout.b), layer.maxout.nO, layer.maxout.nI);
+    add(`L${l}_W`, pk.outW);
+    add(`L${l}_b`, pk.outB);
+    add(`L${l}_ln_G`, decode(layer.ln.G));
+    add(`L${l}_ln_b`, decode(layer.ln.b));
+  }
+
+  const tagNO = tg.labels.length, tagNI = tg.W.shape[1], tagN8 = (tagNO + 7) & ~7;
+  const tagB = new Float32Array(tagN8);
+  tagB.set(decode(tg.b));
+  add('tagger_W', packW8(decode(tg.W), tagNO, tagNI));
+  add('tagger_b', tagB);
+
+  const t2lNO = p.tok2vecToLower.W.shape[0], t2lNI = p.tok2vecToLower.W.shape[1];
+  add('parser_t2l_W', packW8(decode(p.tok2vecToLower.W), t2lNO, t2lNI));
+  add('parser_t2l_b', decode(p.tok2vecToLower.b));
+
+  // Split precompAffine.W into f0..f2 (384x64 eager) and f3..f7 (5 x 128x64 lazy contiguous!)
+  const preW = decode(p.precompAffine.W);
+  add('parser_pre02_W', packW8(preW.subarray(0, 384 * 64), 384, 64));
+  const pre37 = new Float32Array(5 * 128 * 64);
+  for (let f = 3; f < 8; f++) {
+    pre37.set(packW8(preW.subarray(f * 128 * 64, (f + 1) * 128 * 64), 128, 64), (f - 3) * 128 * 64);
+  }
+  add('parser_pre37_W', pre37);
+  add('parser_lB', decode(p.precompAffine.b));
+  add('parser_lPad', decode(p.precompAffine.pad));
+
+  const mN = p.moves.length, mN8 = (mN + 7) & ~7;
+  const uB = new Float32Array(mN8);
+  uB.set(decode(p.upper.b));
+  add('parser_uWp', packW8(decode(p.upper.W), mN, 64));
+  add('parser_uB', uB);
+
+  const useShared = options.shared !== false && typeof SharedArrayBuffer === 'function';
+  const buf = useShared ? new SharedArrayBuffer(off * 4) : new ArrayBuffer(off * 4);
+  const view = new Float32Array(buf);
+  for (let i = 0; i < chunks.length; i++) view.set(chunks[i].arr, chunks[i].off);
+
+  const meta = {
+    format: 'era-spacy-lite-packed-v1',
+    meta: header.meta,
+    symbols: header.symbols || Object.create(null),
+    tokenizer: header.tokenizer,
+    tok2vec: {
+      columns: t2v.columns,
+      pad: t2v.pad || 0,
+      layerCount: t2v.layers.length,
+      embeds: embedsDecoded.slice(0, 4).map(e => ({ column: e.column, nV: e.nV, nO: e.nO, seed: e.seed, length: e.E.length }))
+    },
+    tagger: { kind: tg.kind, labels: tg.labels, nO: tagNO, nI: tagNI },
+    parser: { moves: p.moves, unseenClasses: p.unseenClasses || [], nF: p.nrFeature, nO: p.hiddenWidth, nP: p.maxoutPieces },
+    attributeRuler: header.attributeRuler || []
+  };
+
+  return { meta, layout, buf, packedFloats: off, isShared: useShared };
+}
+
+function serializePackedModel(packed, sourceSha256 = '') {
+  const headerObj = {
+    version: ERAC_VERSION,
+    sourceSha256: String(sourceSha256 || ''),
+    meta: packed.meta,
+    layout: packed.layout,
+    packedFloats: packed.packedFloats
+  };
+  const headerBytes = encodeUtf8(JSON.stringify(headerObj));
+  const rawOffset = 12 + headerBytes.length;
+  const padLen = (-rawOffset) & 15;
+  const dataOffset = rawOffset + padLen;
+  const weightBytes = packed.packedFloats * 4;
+  const out = new Uint8Array(dataOffset + weightBytes);
+  out[0] = ERAC_MAGIC[0]; out[1] = ERAC_MAGIC[1]; out[2] = ERAC_MAGIC[2]; out[3] = ERAC_MAGIC[3];
+  const dv = new DataView(out.buffer);
+  dv.setUint32(4, ERAC_VERSION, true);
+  dv.setUint32(8, headerBytes.length, true);
+  out.set(headerBytes, 12);
+  out.set(new Uint8Array(packed.buf, 0, weightBytes), dataOffset);
+  return out;
+}
+
+function deserializePackedModel(rawBytes, expectedSha256 = '', options = {}) {
+  const bytes = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
+  if (bytes.length < 16 || bytes[0] !== ERAC_MAGIC[0] || bytes[1] !== ERAC_MAGIC[1] || bytes[2] !== ERAC_MAGIC[2] || bytes[3] !== ERAC_MAGIC[3]) {
+    throw new Error('Invalid .erac magic');
+  }
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const ver = dv.getUint32(4, true);
+  if (ver !== ERAC_VERSION) throw new Error(`Unsupported .erac version: ${ver}`);
+  const headerLen = dv.getUint32(8, true);
+  if (12 + headerLen > bytes.length) throw new Error('Truncated .erac header');
+  const parsed = JSON.parse(decodeUtf8(bytes.subarray(12, 12 + headerLen)));
+  if (parsed?.meta?.format !== 'era-spacy-lite-packed-v1') throw new Error('Invalid .erac metadata');
+  if (expectedSha256 && parsed.sourceSha256 !== expectedSha256) throw new Error('.erac source SHA-256 mismatch');
+  const rawOffset = 12 + headerLen;
+  const dataOffset = rawOffset + ((-rawOffset) & 15);
+  const weightBytes = parsed.packedFloats * 4;
+  if (!Number.isInteger(parsed.packedFloats) || parsed.packedFloats <= 0 || dataOffset + weightBytes !== bytes.length) {
+    throw new Error('Truncated or invalid .erac weight payload');
+  }
+  const useShared = options.shared !== false && typeof SharedArrayBuffer === 'function';
+  const buf = useShared ? new SharedArrayBuffer(weightBytes) : new ArrayBuffer(weightBytes);
+  new Uint8Array(buf).set(bytes.subarray(dataOffset, dataOffset + weightBytes));
+  return { meta: parsed.meta, layout: parsed.layout, buf, packedFloats: parsed.packedFloats, isShared: useShared };
+}
+
+function createRuntimeFromPacked(packed, options = {}) {
+  const { meta, layout, buf } = packed;
+  const lang = meta.meta.language;
+  const reqBackend = options.backend || 'auto';
+  const backend = reqBackend === 'auto' ? detectBackend() : reqBackend;
+
+  // Tokenizer + LexInfo cache
+  const tkH = meta.tokenizer;
+  const rulesMap = new Map(Object.entries(tkH.rules || {}));
+  const multiSpecials = [];
+  for (const [k, specs] of rulesMap) {
+    if (/\s/.test(k) && !RE_SPACE.test(k)) multiSpecials.push({ key: k, specs });
+  }
+  multiSpecials.sort((a, b) => b.key.length - a.key.length);
+  const tokenizer = {
+    prefixRe: compileRegex(tkH.prefix),
+    suffixRe: compileRegex(tkH.suffix),
+    infixRe: compileRegex(tkH.infix, 'g'),
+    urlRe: compileRegex(tkH.url),
+    tokenRe: compileRegex(tkH.token),
+    rules: rulesMap,
+    multiSpecials,
+    normMap: tkH.normMap || Object.create(null),
+    cache: new Map(),
+    lexCache: new Map()
+  };
+
+  const moves = meta.parser.moves.map(parseMove);
+  const nMoves = moves.length;
+  const nMoves8 = (nMoves + 7) & ~7;
+  const unseenSet = new Set(meta.parser.unseenClasses || []);
+  const taggerLabels = meta.tagger.labels;
+  const taggerKind = meta.tagger.kind;
+  const tagN8 = (taggerLabels.length + 7) & ~7;
+  const taggerParsedMorphs = taggerKind === 'tagger' ? null : taggerLabels.map(lbl => {
+    const m = parseMorphString(lbl);
+    const pos = m.POS && m.POS[0] ? m.POS[0] : '';
+    delete m.POS;
+    return { pos, morph: m };
+  });
+
+  const packedF32 = new Float32Array(buf);
+  const arStages = compileIndexedAttributeRuler(meta.attributeRuler);
+
+  // Build WASM SIMD128 runtime or Pure-JS packed runtime
+  let wasmRT = null;
+  if (backend === 'fma' || backend === 'simd') {
+    const useFma = backend === 'fma';
+    const wasmBytes = options.wasmBytes || buildWasmKernels(useFma);
+    const modKey = useFma ? 'fma' : 'simd';
+    const wasmMod = options.wasmModule || _wasmModuleCache[modKey] || (_wasmModuleCache[modKey] = new WebAssembly.Module(wasmBytes));
+
+    const align64 = n => (n + 63) & ~63;
+    const pStatic = 0;
+    const staticEnd = align64(packedF32.length * 4);
+
+    function computeScratchLayout(capT, capSeqRows, capParaT) {
+      let off = staticEnd;
+      const allocBytes = n => { const p = off; off += align64(n); return p; };
+      // Tiny permanent metadata (~6 KB)
+      const pMoveTypes = allocBytes(nMoves8);
+      const pMoveFlags = allocBytes(nMoves8);
+      const pAeCfg = allocBytes(64);
+      const pAeScratch = allocBytes(832 + nMoves8 * 4 + 64);
+      const pHashBuf = allocBytes(4096);
+      const arena0 = off;
+
+      // Phase A (fillTokenInitBatch): pInitIn + pInitOut (reuses arena0!)
+      let aA = arena0;
+      const pInitIn = aA; aA += align64(capT * 96 * 4);
+      const pInitOut = aA; aA += align64(capT * 288 * 4);
+
+      // Phase B/C/D keep pTokVecs at arena0, then overlap stage-local buffers at arena1!
+      const pTokVecs = arena0;
+      const arena1 = arena0 + align64(capT * 96 * 4);
+
+      // Phase B (tok2vec 4 layers): pSeq + pOut + pRowIdx
+      let aB = arena1;
+      const pSeq = aB; aB += align64(capSeqRows * 96 * 4);
+      const pOut = aB; aB += align64(capSeqRows * 96 * 4);
+      const pRowIdx = aB; aB += align64(capSeqRows * 4);
+
+      // Phase C (tagger): pTagOut
+      const pTagOut = arena1;
+      const aC = arena1 + align64(capT * tagN8 * 4);
+
+      // Phase D (parser): pX64 + pCached02 + per-paragraph pCached37/pComputed37/pAeDyn
+      let aD = arena1;
+      const pX64 = aD; aD += align64(capT * 64 * 4);
+      const pCached02 = aD; aD += align64(capT * 384 * 4);
+      const pCached37 = aD; aD += align64(capParaT * 5 * 128 * 4);
+      const pComputed37 = aD; aD += align64(capParaT * 5 + 16);
+      const pSentStarts = aD; aD += align64(capParaT + 16);
+      const pHeads = aD; aD += align64(capParaT * 4);
+      const pDepCls = aD; aD += align64(capParaT * 4);
+      const maxSteps = capParaT * 8 + 64;
+      const dynBytes = (capParaT + 8) * 8 + ((capParaT + 7) & ~7) + capParaT * 8 + maxSteps * 12 + 64;
+      const pAeDyn = aD; aD += align64(dynBytes);
+
+      const totalBytes = Math.max(aA, aB, aC, aD);
+      return {
+        capT, capSeqRows, capParaT, totalBytes,
+        pSeq, pOut, pRowIdx, pTokVecs, pInitIn, pInitOut, pTagOut, pX64, pCached02, pCached37, pComputed37,
+        pMoveTypes, pMoveFlags, pAeCfg, pAeScratch, pSentStarts, pHeads, pDepCls, pAeDyn, pHashBuf
+      };
+    }
+
+    let sl = computeScratchLayout(1024, 1280, 256);
+    const initPages = Math.max(128, Math.ceil(sl.totalBytes / 65536) + 2);
+    const mem = new WebAssembly.Memory({ initial: initPages });
+    const inst = new WebAssembly.Instance(wasmMod, { env: { memory: mem } });
+
+    const rt = {
+      mem, inst, exports: inst.exports, sl,
+      wf32: null, wi32: null, wu32: null, wu8: null,
+      ptr: k => pStatic + layout[k] * 4,
+      refreshViews() {
+        const b = this.mem.buffer;
+        this.wf32 = new Float32Array(b);
+        this.wi32 = new Int32Array(b);
+        this.wu32 = new Uint32Array(b);
+        this.wu8 = new Uint8Array(b);
+      },
+      writeStaticMeta() {
+        const s = this.sl;
+        for (let c = 0; c < nMoves; c++) {
+          this.wu8[s.pMoveTypes + c] = moves[c].move;
+          this.wu8[s.pMoveFlags + c] = ((moves[c].label === 'subtok' && (moves[c].move === 2 || moves[c].move === 3)) ? 1 : 0) | (unseenSet.has(c) ? 2 : 0);
+        }
+        // Precompute 5-bit move-type presence mask per 8-col upper panel at pAeScratch+40 (supports up to 24 panels = 192 moves)
+        const nPanels = nMoves8 >> 3;
+        for (let p = 0; p < nPanels && p < 24; p++) {
+          let mask = 0;
+          for (let j = 0; j < 8; j++) {
+            const c = p * 8 + j;
+            if (c < nMoves && !unseenSet.has(c)) mask |= (1 << moves[c].move);
+          }
+          this.wu8[s.pAeScratch + 40 + p] = mask;
+        }
+        const cfgI = s.pAeCfg >> 2;
+        this.wi32[cfgI + 0] = s.pCached37;
+        this.wi32[cfgI + 1] = s.pComputed37;
+        this.wi32[cfgI + 2] = this.ptr('parser_pre37_W');
+        this.wi32[cfgI + 3] = this.ptr('parser_lB');
+        this.wi32[cfgI + 4] = this.ptr('parser_lPad');
+        this.wi32[cfgI + 5] = this.ptr('parser_uWp');
+        this.wi32[cfgI + 6] = this.ptr('parser_uB');
+        this.wi32[cfgI + 7] = s.pMoveTypes;
+        this.wi32[cfgI + 8] = s.pMoveFlags;
+        this.wi32[cfgI + 9] = nMoves;
+        this.wi32[cfgI + 10] = nMoves8;
+        this.wi32[cfgI + 11] = s.pAeScratch;
+        this.wi32[cfgI + 12] = s.pSentStarts;
+        this.wi32[cfgI + 13] = s.pHeads;
+        this.wi32[cfgI + 14] = s.pDepCls;
+        this.wi32[cfgI + 15] = s.pAeDyn;
+      },
+      ensureCapacity(needT, needSeqRows, needParaT) {
+        if (needT <= this.sl.capT && needSeqRows <= this.sl.capSeqRows && needParaT <= this.sl.capParaT) return;
+        const nextT = Math.max(needT, this.sl.capT);
+        const nextSeq = Math.max(needSeqRows, this.sl.capSeqRows);
+        const nextPara = Math.max(needParaT, this.sl.capParaT);
+        this.sl = computeScratchLayout(nextT, nextSeq, nextPara);
+        const needPages = Math.ceil(this.sl.totalBytes / 65536) + 2;
+        const curPages = this.mem.buffer.byteLength >> 16;
+        if (needPages > curPages) this.mem.grow(needPages - curPages);
+        this.refreshViews();
+        this.writeStaticMeta();
+      }
+    };
+    rt.refreshViews();
+    rt.wf32.set(packedF32, 0);
+    rt.writeStaticMeta();
+    wasmRT = rt;
+  }
+
+  const slicePacked = (k, len) => packedF32.subarray(layout[k], layout[k] + len);
+  const embeds = meta.tok2vec.embeds.map((e, i) => ({
+    column: e.column, nV: e.nV, nO: e.nO, seed: e.seed >>> 0, E: slicePacked(`emb_${i}`, e.length)
+  }));
+
+  const runtime = {
+    meta: meta.meta,
+    language: lang,
+    backend,
+    _packed: packed,
+    symbols: meta.symbols || Object.create(null),
+    stringIdCache: new Map(),
+    stringIdU32Cache: new Map(),
+    tokenizer,
+    embeds,
+    initBase: [0, 1, 2, 3].map(i => slicePacked(`init_base_${i}`, 288)),
+    initLnG: slicePacked('init_ln_G', 96),
+    initLnB: slicePacked('init_ln_b', 96),
+    layerCount: meta.tok2vec.layerCount,
+    pad: meta.tok2vec.pad,
+    tagger: { kind: taggerKind, labels: taggerLabels, nO: taggerLabels.length, nI: meta.tagger.nI, n8: tagN8, parsedMorphs: taggerParsedMorphs },
+    parser: { moves, nMoves, nMoves8, unseenSet, nF: meta.parser.nF, nO: meta.parser.nO, nP: meta.parser.nP },
+    arStages,
+    colCache: [new Map(), new Map(), new Map(), new Map()],
+    tokInitCache: new Map(),
+    wasmRT,
+    // Views for pure-JS Tier 3 fallback
+    jsWeights: wasmRT ? null : {
+      initWcol: [0, 1, 2, 3].map(c => slicePacked(`init_Wcol_${c}`, 288 * 96)),
+      layers: Array.from({ length: meta.tok2vec.layerCount }, (_, l) => ({
+        W: slicePacked(`L${l}_W`, 96 * 3 * 288),
+        b: slicePacked(`L${l}_b`, 96 * 3),
+        lnG: slicePacked(`L${l}_ln_G`, 96),
+        lnB: slicePacked(`L${l}_ln_b`, 96)
+      })),
+      taggerW: slicePacked('tagger_W', tagN8 * meta.tagger.nI),
+      taggerB: slicePacked('tagger_b', tagN8),
+      t2lW: slicePacked('parser_t2l_W', 64 * 96),
+      t2lB: slicePacked('parser_t2l_b', 64),
+      pre02W: slicePacked('parser_pre02_W', 384 * 64),
+      pre37W: slicePacked('parser_pre37_W', 5 * 128 * 64),
+      lB: slicePacked('parser_lB', 128),
+      lPad: slicePacked('parser_lPad', 1024),
+      uWp: slicePacked('parser_uWp', nMoves8 * 64),
+      uB: slicePacked('parser_uB', nMoves8)
+    }
+  };
+  return runtime;
+}
+
+function packModelFromRawBytes(rawBytes, options = {}) {
   const bytes = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
   if (bytes.length < 8 || bytes[0] !== 0x45 || bytes[1] !== 0x52 || bytes[2] !== 0x41 || bytes[3] !== 0x4d) {
     throw new Error('Invalid model pack magic (expected ERAM)');
@@ -315,115 +1776,12 @@ function loadModelFromRawBytes(rawBytes) {
   const padLen = (-(8 + headerLen)) & 3;
   const blobOffset = 8 + headerLen + padLen;
   const decode = ref => decodeTensor(bytes, blobOffset, ref);
+  return packFromRawHeaderAndBlobs(header, decode, options);
+}
 
-  // Tokenizer
-  const tk = header.tokenizer;
-  const rulesMap = new Map(Object.entries(tk.rules || {}));
-  // Identify multi-token / space-containing special cases for post-pass (e.g., "EE. UU.")
-  const multiSpecials = [];
-  for (const [k, specs] of rulesMap) {
-    if (/\s/.test(k) && !RE_SPACE.test(k)) {
-      multiSpecials.push({ key: k, specs });
-    }
-  }
-  multiSpecials.sort((a, b) => b.key.length - a.key.length);
-
-  const tokenizer = {
-    prefixRe: compileRegex(tk.prefix),
-    suffixRe: compileRegex(tk.suffix),
-    infixRe: compileRegex(tk.infix, 'g'),
-    urlRe: compileRegex(tk.url),
-    tokenRe: compileRegex(tk.token),
-    rules: rulesMap,
-    multiSpecials,
-    normMap: tk.normMap || Object.create(null),
-    cache: new Map()
-  };
-
-  // Tok2Vec
-  const t2v = header.tok2vec;
-  const tok2vec = {
-    columns: t2v.columns,
-    embeds: t2v.embeds.map(e => ({
-      column: e.column,
-      nV: e.nV,
-      nO: e.nO,
-      seed: e.seed >>> 0,
-      E: decode(e.E)
-    })),
-    init: {
-      maxout: {
-        nO: t2v.init.maxout.nO,
-        nP: t2v.init.maxout.nP,
-        nI: t2v.init.maxout.nI,
-        W: decode(t2v.init.maxout.W),
-        b: decode(t2v.init.maxout.b)
-      },
-      ln: { G: decode(t2v.init.ln.G), b: decode(t2v.init.ln.b) }
-    },
-    pad: t2v.pad || 0,
-    layers: t2v.layers.map(l => ({
-      window: l.window,
-      maxout: {
-        nO: l.maxout.nO,
-        nP: l.maxout.nP,
-        nI: l.maxout.nI,
-        W: decode(l.maxout.W),
-        b: decode(l.maxout.b)
-      },
-      ln: { G: decode(l.ln.G), b: decode(l.ln.b) }
-    }))
-  };
-
-  // Tagger or Morphologizer
-  const tg = header.tagger;
-  const tagger = {
-    kind: tg.kind,
-    labels: tg.labels,
-    nO: tg.labels.length,
-    nI: tg.W.shape[1],
-    W: decode(tg.W),
-    b: decode(tg.b)
-  };
-
-  // Parser
-  const p = header.parser;
-  const parser = {
-    moves: p.moves.map(parseMove),
-    unseenSet: new Set(p.unseenClasses || []),
-    nF: p.nrFeature,
-    nO: p.hiddenWidth,
-    nP: p.maxoutPieces,
-    t2l: {
-      nO: p.tok2vecToLower.W.shape[0],
-      nI: p.tok2vecToLower.W.shape[1],
-      W: decode(p.tok2vecToLower.W),
-      b: decode(p.tok2vecToLower.b)
-    },
-    lower: {
-      W: decode(p.precompAffine.W),
-      b: decode(p.precompAffine.b),
-      pad: decode(p.precompAffine.pad)
-    },
-    upper: {
-      nO: p.upper.W.shape[0],
-      nI: p.upper.W.shape[1],
-      W: decode(p.upper.W),
-      b: decode(p.upper.b)
-    }
-  };
-
-  return {
-    meta: header.meta,
-    language: header.meta.language,
-    symbols: header.symbols || Object.create(null),
-    stringIdCache: new Map(),
-    tokenizer,
-    tok2vec,
-    tagger,
-    parser,
-    attributeRuler: compileAttributeRuler(header.attributeRuler)
-  };
+function loadModelFromRawBytes(rawBytes, options = {}) {
+  const packed = packModelFromRawBytes(rawBytes, options);
+  return createRuntimeFromPacked(packed, options);
 }
 
 async function gunzipBytes(gzBytes) {
@@ -442,18 +1800,22 @@ async function gunzipBytes(gzBytes) {
   throw new Error('No gzip decompression runtime available');
 }
 
-async function loadModelFromGzipBytes(gzBytes) {
+async function loadModelFromGzipBytes(gzBytes, options = {}) {
   const raw = await gunzipBytes(gzBytes);
-  return loadModelFromRawBytes(raw);
+  return loadModelFromRawBytes(raw, options);
 }
 
-async function loadModelFromFile(filePath) {
+async function loadModelFromFile(filePath, options = {}) {
   const fs = require('fs');
   const data = await fs.promises.readFile(filePath);
-  if (data.length >= 2 && data[0] === 0x1f && data[1] === 0x8b) {
-    return loadModelFromGzipBytes(data);
+  if (data.length >= 4 && data[0] === ERAC_MAGIC[0] && data[1] === ERAC_MAGIC[1] && data[2] === ERAC_MAGIC[2] && data[3] === ERAC_MAGIC[3]) {
+    const packed = deserializePackedModel(data, options.expectedSha256 || '', options);
+    return createRuntimeFromPacked(packed, options);
   }
-  return loadModelFromRawBytes(data);
+  if (data.length >= 2 && data[0] === 0x1f && data[1] === 0x8b) {
+    return loadModelFromGzipBytes(data, options);
+  }
+  return loadModelFromRawBytes(data, options);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -617,18 +1979,52 @@ function tokenizeSpan(tk, span, out) {
   }
 }
 
+function getLexInfo(tk, lang, t) {
+  let info = tk.lexCache.get(t);
+  if (info) return info;
+  const lower = t.toLowerCase();
+  const defaultNorm = Object.prototype.hasOwnProperty.call(tk.normMap, t) ? tk.normMap[t] : lower;
+  let isAscii = true;
+  for (let i = 0; i < t.length; i++) {
+    if (t.charCodeAt(i) >= 128) { isAscii = false; break; }
+  }
+  let prefix, suffix, isSpace;
+  if (isAscii) {
+    prefix = t.length ? t[0] : '';
+    suffix = t.length <= 3 ? t : t.slice(-3);
+    if (t.length > 0 && ASCII_WS[t.charCodeAt(0)] === 1) {
+      isSpace = true;
+      for (let i = 1; i < t.length; i++) {
+        if (ASCII_WS[t.charCodeAt(i)] !== 1) { isSpace = false; break; }
+      }
+    } else {
+      isSpace = false;
+    }
+  } else {
+    const cps = Array.from(t);
+    prefix = cps[0] || '';
+    suffix = cps.length <= 3 ? t : cps.slice(-3).join('');
+    isSpace = RE_SPACE.test(t);
+  }
+  const isPunct = !isSpace && RE_PUNCT.test(t);
+  const hasAlnum = !isSpace && !isPunct && RE_ALNUM.test(t) ? true : (!isSpace && RE_ALNUM.test(t));
+  info = { lower, defaultNorm, prefix, suffix, shape: wordShape(t), isSpace, isPunct, hasAlnum, likeNum: isLikeNum(t, lang) };
+  if (tk.lexCache.size < 32768) tk.lexCache.set(t, info);
+  return info;
+}
+
 function tokenize(model, text) {
   const tk = model.tokenizer;
   const lang = model.language;
   if (!text) return [];
   const rawTokens = [];
-  let inWs = RE_CHAR_SPACE.test(text[0]);
-  let start = 0;
   const len = text.length;
+  let inWs = isWsChar(text.charCodeAt(0), text[0]);
+  let start = 0;
 
   for (let i = 0; i < len; i++) {
-    const ch = text[i];
-    const ws = RE_CHAR_SPACE.test(ch);
+    const code = text.charCodeAt(i);
+    const ws = code < 128 ? ASCII_WS[code] === 1 : RE_CHAR_SPACE.test(text[i]);
     if (ws !== inWs) {
       if (start < i) {
         const span = text.slice(start, i);
@@ -636,16 +2032,17 @@ function tokenize(model, text) {
         tokenizeSpan(tk, span, rawTokens);
         let curIdx = start;
         for (let k = before; k < rawTokens.length; k++) {
+          const rk = rawTokens[k];
           rawTokens[k] = {
-            text: rawTokens[k].o,
-            normOverride: rawTokens[k].n,
+            text: rk.o,
+            normOverride: rk.n,
             idx: curIdx,
             spacy: false
           };
-          curIdx += rawTokens[k].text.length;
+          curIdx += rk.o.length;
         }
       }
-      if (ch === ' ') {
+      if (code === 32) {
         if (rawTokens.length > 0) rawTokens[rawTokens.length - 1].spacy = true;
         start = i + 1;
       } else {
@@ -660,16 +2057,17 @@ function tokenize(model, text) {
     tokenizeSpan(tk, span, rawTokens);
     let curIdx = start;
     for (let k = before; k < rawTokens.length; k++) {
+      const rk = rawTokens[k];
       rawTokens[k] = {
-        text: rawTokens[k].o,
-        normOverride: rawTokens[k].n,
+        text: rk.o,
+        normOverride: rk.n,
         idx: curIdx,
         spacy: false
       };
-      curIdx += rawTokens[k].text.length;
+      curIdx += rk.o.length;
     }
     if (rawTokens.length > 0) {
-      rawTokens[rawTokens.length - 1].spacy = text[len - 1] === ' ' && !inWs;
+      rawTokens[rawTokens.length - 1].spacy = text.charCodeAt(len - 1) === 32 && !inWs;
     }
   }
 
@@ -709,34 +2107,28 @@ function tokenize(model, text) {
     }
   }
 
-  const normMap = tk.normMap;
-  const tokens = new Array(rawTokens.length);
-  for (let i = 0; i < rawTokens.length; i++) {
+  const n = rawTokens.length;
+  const tokens = new Array(n);
+  for (let i = 0; i < n; i++) {
     const rt = rawTokens[i];
     const t = rt.text;
-    const lower = t.toLowerCase();
-    const norm = rt.normOverride !== undefined
-      ? rt.normOverride
-      : (Object.prototype.hasOwnProperty.call(normMap, t) ? normMap[t] : lower);
-    const cps = Array.from(t);
-    const prefix = cps[0] || '';
-    const suffix = cps.length <= 3 ? t : cps.slice(-3).join('');
-    const isSpace = RE_SPACE.test(t);
-    const isPunct = !isSpace && RE_PUNCT.test(t);
+    const info = getLexInfo(tk, lang, t);
+    const norm = rt.normOverride !== undefined ? rt.normOverride : info.defaultNorm;
     tokens[i] = {
       i,
       text: t,
       idx: rt.idx,
       endIdx: rt.idx + t.length,
       spacy: rt.spacy,
-      lower,
+      lower: info.lower,
       norm,
-      prefix,
-      suffix,
-      shape: wordShape(t),
-      isSpace,
-      isPunct,
-      likeNum: isLikeNum(t, lang),
+      prefix: info.prefix,
+      suffix: info.suffix,
+      shape: info.shape,
+      isSpace: info.isSpace,
+      isPunct: info.isPunct,
+      hasAlnum: info.hasAlnum,
+      likeNum: info.likeNum,
       pos: '',
       tag: '',
       morph: Object.create(null),
@@ -752,144 +2144,7 @@ function tokenize(model, text) {
 }
 
 /* -------------------------------------------------------------------------- */
-/* Neural Primitives (HashEmbed, Maxout, LayerNorm, ExpandWindow, Linear)     */
-/* -------------------------------------------------------------------------- */
-
-function runMaxout(X, nRows, layer) {
-  const { nO, nP, nI, W, b } = layer;
-  const out = new Float32Array(nRows * nO);
-  const strideO = nP * nI;
-  const nI4 = nI & ~3;
-  for (let r = 0; r < nRows; r++) {
-    const xBase = r * nI;
-    const oBase = r * nO;
-    for (let o = 0; o < nO; o++) {
-      let best = -Infinity;
-      const wOBase = o * strideO;
-      const bOBase = o * nP;
-      for (let p = 0; p < nP; p++) {
-        let s0 = b[bOBase + p], s1 = 0, s2 = 0, s3 = 0;
-        const wBase = wOBase + p * nI;
-        let k = 0;
-        for (; k < nI4; k += 4) {
-          s0 += X[xBase + k] * W[wBase + k];
-          s1 += X[xBase + k + 1] * W[wBase + k + 1];
-          s2 += X[xBase + k + 2] * W[wBase + k + 2];
-          s3 += X[xBase + k + 3] * W[wBase + k + 3];
-        }
-        let sum = s0 + s1 + s2 + s3;
-        for (; k < nI; k++) sum += X[xBase + k] * W[wBase + k];
-        if (sum > best) best = sum;
-      }
-      out[oBase + o] = best;
-    }
-  }
-  return out;
-}
-
-function runLayerNormInPlace(X, nRows, width, ln) {
-  const { G, b } = ln;
-  const invW = 1 / width;
-  for (let r = 0; r < nRows; r++) {
-    const base = r * width;
-    let sum = 0;
-    for (let j = 0; j < width; j++) sum += X[base + j];
-    const mu = sum * invW;
-    let sq = 0;
-    for (let j = 0; j < width; j++) {
-      const d = X[base + j] - mu;
-      sq += d * d;
-    }
-    const invStd = 1 / Math.sqrt(sq * invW + 1e-8);
-    for (let j = 0; j < width; j++) {
-      X[base + j] = (X[base + j] - mu) * invStd * G[j] + b[j];
-    }
-  }
-}
-
-function expandWindow(X, nRows, width, windowSize) {
-  const nCols = 2 * windowSize + 1;
-  const outWidth = nCols * width;
-  const out = new Float32Array(nRows * outWidth);
-  for (let r = 0; r < nRows; r++) {
-    const dstRow = r * outWidth;
-    for (let w = -windowSize; w <= windowSize; w++) {
-      const srcRow = r + w;
-      if (srcRow >= 0 && srcRow < nRows) {
-        const srcBase = srcRow * width;
-        const dstBase = dstRow + (w + windowSize) * width;
-        for (let j = 0; j < width; j++) out[dstBase + j] = X[srcBase + j];
-      }
-    }
-  }
-  return out;
-}
-
-function runTok2Vec(model, tokens) {
-  const T = tokens.length;
-  const t2v = model.tok2vec;
-  const width = t2v.init.maxout.nO;
-  if (T === 0) return new Float32Array(0);
-
-  // 1. Extract 6 feature columns (uint64 BigInt) & HashEmbed -> concat (T, 576)
-  const totalEmbedW = t2v.embeds.reduce((s, e) => s + e.nO, 0);
-  const concat = new Float32Array(T * totalEmbedW);
-  const hashes = new Uint32Array(4);
-  let colOffset = 0;
-
-  for (let c = 0; c < t2v.embeds.length; c++) {
-    const emb = t2v.embeds[c];
-    const colName = t2v.columns[emb.column];
-    const { nV, nO, seed, E } = emb;
-    for (let t = 0; t < T; t++) {
-      const tok = tokens[t];
-      let id;
-      if (colName === 'NORM') id = getStringId(tok.norm, model.symbols, model.stringIdCache);
-      else if (colName === 'PREFIX') id = getStringId(tok.prefix, model.symbols, model.stringIdCache);
-      else if (colName === 'SUFFIX') id = getStringId(tok.suffix, model.symbols, model.stringIdCache);
-      else if (colName === 'SHAPE') id = getStringId(tok.shape, model.symbols, model.stringIdCache);
-      else if (colName === 'SPACY') id = tok.spacy ? 1n : 0n;
-      else if (colName === 'IS_SPACE') id = tok.isSpace ? 1n : 0n;
-      else id = 0n;
-
-      murmurHash3_x86_128_uint64(id, seed, hashes, 0);
-      const r0 = (hashes[0] % nV) * nO;
-      const r1 = (hashes[1] % nV) * nO;
-      const r2 = (hashes[2] % nV) * nO;
-      const r3 = (hashes[3] % nV) * nO;
-      const dst = t * totalEmbedW + colOffset;
-      for (let j = 0; j < nO; j++) {
-        concat[dst + j] = E[r0 + j] + E[r1 + j] + E[r2 + j] + E[r3 + j];
-      }
-    }
-    colOffset += nO;
-  }
-
-  // 2. Init maxout + layernorm -> (T, 96)
-  let h = runMaxout(concat, T, t2v.init.maxout);
-  runLayerNormInPlace(h, T, width, t2v.init.ln);
-
-  // 3. Pad = 4 rows of zeros before and after sequence (with_array(..., pad=4))
-  const pad = t2v.pad;
-  const paddedRows = T + 2 * pad;
-  let seq = new Float32Array(paddedRows * width);
-  seq.set(h, pad * width);
-
-  // 4. Residual(expand_window >> maxout >> layernorm) x 4
-  for (let l = 0; l < t2v.layers.length; l++) {
-    const layer = t2v.layers[l];
-    const win = expandWindow(seq, paddedRows, width, layer.window);
-    const out = runMaxout(win, paddedRows, layer.maxout);
-    runLayerNormInPlace(out, paddedRows, width, layer.ln);
-    for (let i = 0; i < seq.length; i++) seq[i] += out[i];
-  }
-
-  // 5. Unpad -> (T, 96)
-  return seq.subarray(pad * width, (pad + T) * width);
-}
-
-/* -------------------------------------------------------------------------- */
-/* Tagger (EN) & Morphologizer (ES)                                           */
+/* Neural Primitives (Tier 1/2 WASM SIMD128+FMA + Tier 3 Pure-JS Packed)      */
 /* -------------------------------------------------------------------------- */
 
 function parseMorphString(morphStr) {
@@ -906,43 +2161,6 @@ function parseMorphString(morphStr) {
   }
   return out;
 }
-
-function runTaggerOrMorph(model, tokens, tokvecs) {
-  const tg = model.tagger;
-  const { nO, nI, W, b, labels, kind } = tg;
-  const T = tokens.length;
-
-  for (let t = 0; t < T; t++) {
-    const xBase = t * nI;
-    let bestIdx = 0;
-    let bestScore = -Infinity;
-    for (let o = 0; o < nO; o++) {
-      let sum = b[o];
-      const wBase = o * nI;
-      for (let k = 0; k < nI; k++) sum += tokvecs[xBase + k] * W[wBase + k];
-      if (sum > bestScore) {
-        bestScore = sum;
-        bestIdx = o;
-      }
-    }
-    const label = labels[bestIdx];
-    if (kind === 'tagger') {
-      tokens[t].tag = label;
-    } else {
-      // Morphologizer label e.g. "POS=VERB|Mood=Ind|Number=Sing|Person=3|Tense=Pres|VerbForm=Fin"
-      const m = parseMorphString(label);
-      if (m.POS && m.POS[0]) {
-        tokens[t].pos = m.POS[0];
-        delete m.POS;
-      }
-      tokens[t].morph = m;
-    }
-  }
-}
-
-/* -------------------------------------------------------------------------- */
-/* Reading Era Sentences (EN pre-parser sentence-start constraints)           */
-/* -------------------------------------------------------------------------- */
 
 function readingEraSentences(tokens) {
   for (let i = 1; i < tokens.length; i++) {
@@ -963,239 +2181,532 @@ function readingEraSentences(tokens) {
   }
 }
 
-/* -------------------------------------------------------------------------- */
-/* TransitionBasedParser (ArcEager + Deprojectivize + Sentence Boundaries)    */
-/* -------------------------------------------------------------------------- */
+/* --- Tier 3 Pure-JS Packed Fallbacks (bit-exact with WASM SIMD kernels) --- */
 
-function runParser(model, tokens, tokvecs) {
+function jsGemmPacked(A, Bp, bias, C, M, N, K, strideA, strideC) {
+  for (let nb = 0; nb < N; nb += 8) {
+    const pBBase = (nb >> 3) * K * 8;
+    const b0 = bias ? bias[nb] : 0, b1 = bias ? bias[nb + 1] : 0, b2 = bias ? bias[nb + 2] : 0, b3 = bias ? bias[nb + 3] : 0;
+    const b4 = bias ? bias[nb + 4] : 0, b5 = bias ? bias[nb + 5] : 0, b6 = bias ? bias[nb + 6] : 0, b7 = bias ? bias[nb + 7] : 0;
+    for (let r = 0; r < M; r++) {
+      let c0 = b0, c1 = b1, c2 = b2, c3 = b3, c4 = b4, c5 = b5, c6 = b6, c7 = b7;
+      const aBase = r * strideA;
+      let pB = pBBase;
+      for (let k = 0; k < K; k++) {
+        const a = A[aBase + k];
+        c0 += a * Bp[pB]; c1 += a * Bp[pB + 1]; c2 += a * Bp[pB + 2]; c3 += a * Bp[pB + 3];
+        c4 += a * Bp[pB + 4]; c5 += a * Bp[pB + 5]; c6 += a * Bp[pB + 6]; c7 += a * Bp[pB + 7];
+        pB += 8;
+      }
+      const cBase = r * strideC + nb;
+      C[cBase] = c0; C[cBase + 1] = c1; C[cBase + 2] = c2; C[cBase + 3] = c3;
+      C[cBase + 4] = c4; C[cBase + 5] = c5; C[cBase + 6] = c6; C[cBase + 7] = c7;
+    }
+  }
+}
+
+function jsMaxout3Indexed(seq, Bp, bias, out, rowIdx, M, nO, K) {
+  for (let nb = 0; nb < nO; nb += 8) {
+    const panelBase = (nb >> 3) * 3;
+    for (let m = 0; m < M; m++) {
+      const aBase = (rowIdx[m] - 1) * 96;
+      let m0 = -Infinity, m1 = -Infinity, m2 = -Infinity, m3 = -Infinity;
+      let m4 = -Infinity, m5 = -Infinity, m6 = -Infinity, m7 = -Infinity;
+      for (let p = 0; p < 3; p++) {
+        const pi = panelBase + p;
+        const bi = pi * 8;
+        let c0 = bias[bi], c1 = bias[bi + 1], c2 = bias[bi + 2], c3 = bias[bi + 3];
+        let c4 = bias[bi + 4], c5 = bias[bi + 5], c6 = bias[bi + 6], c7 = bias[bi + 7];
+        let pB = pi * K * 8;
+        for (let k = 0; k < K; k++) {
+          const a = seq[aBase + k];
+          c0 += a * Bp[pB]; c1 += a * Bp[pB + 1]; c2 += a * Bp[pB + 2]; c3 += a * Bp[pB + 3];
+          c4 += a * Bp[pB + 4]; c5 += a * Bp[pB + 5]; c6 += a * Bp[pB + 6]; c7 += a * Bp[pB + 7];
+          pB += 8;
+        }
+        if (c0 > m0) m0 = c0; if (c1 > m1) m1 = c1; if (c2 > m2) m2 = c2; if (c3 > m3) m3 = c3;
+        if (c4 > m4) m4 = c4; if (c5 > m5) m5 = c5; if (c6 > m6) m6 = c6; if (c7 > m7) m7 = c7;
+      }
+      const oBase = m * nO + nb;
+      out[oBase] = m0; out[oBase + 1] = m1; out[oBase + 2] = m2; out[oBase + 3] = m3;
+      out[oBase + 4] = m4; out[oBase + 5] = m5; out[oBase + 6] = m6; out[oBase + 7] = m7;
+    }
+  }
+}
+
+function jsLayerNormResidual96Indexed(seq, out, G, b, rowIdx, nRows, dst) {
+  const invW = 1 / 96;
+  for (let m = 0; m < nRows; m++) {
+    const oBase = m * 96;
+    const sBase = rowIdx[m] * 96;
+    const dArr = dst || seq;
+    const dBase = dst ? oBase : sBase;
+    let sum = 0;
+    for (let j = 0; j < 96; j++) sum += out[oBase + j];
+    const mu = sum * invW;
+    let sq = 0;
+    for (let j = 0; j < 96; j++) { const d = out[oBase + j] - mu; sq += d * d; }
+    const invStd = 1 / Math.sqrt(sq * invW + 1e-8);
+    for (let j = 0; j < 96; j++) {
+      dArr[dBase + j] = seq[sBase + j] + ((out[oBase + j] - mu) * invStd * G[j] + b[j]);
+    }
+  }
+}
+
+function jsArcEagerRun(model, tokens, X64, xTokOff, cached02, cTokOff) {
   const T = tokens.length;
   if (T === 0) return;
   const P = model.parser;
-  const { nF, nO, nP, t2l, lower, upper, moves, unseenSet } = P;
-  const nMoves = moves.length;
+  const W = model.jsWeights;
+  const { moves, nMoves, nMoves8, unseenSet } = P;
 
-  // 1. tok2vec_to_lower: (T, 96) -> (T, 64)
-  const X = new Float32Array(T * t2l.nO);
-  for (let t = 0; t < T; t++) {
-    const src = t * t2l.nI;
-    const dst = t * t2l.nO;
-    for (let o = 0; o < t2l.nO; o++) {
-      let sum = t2l.b[o];
-      const wBase = o * t2l.nI;
-      for (let k = 0; k < t2l.nI; k++) sum += tokvecs[src + k] * t2l.W[wBase + k];
-      X[dst + o] = sum;
-    }
-  }
-
-  // 2. PrecomputableAffine: cached[t] = X[t] @ W_lower.T, shape (T, nF * nO * nP)
-  const strideF = nO * nP; // 128
-  const strideTok = nF * strideF; // 1024
-  const nI = t2l.nO; // 64
-  const nI4 = nI & ~3;
-  const cached = new Float32Array(T * strideTok);
-  const lW = lower.W;
-  for (let t = 0; t < T; t++) {
-    const xBase = t * nI;
-    const cBase = t * strideTok;
-    for (let j = 0; j < strideTok; j++) {
-      let s0 = 0, s1 = 0, s2 = 0, s3 = 0;
-      const wBase = j * nI;
-      let k = 0;
-      for (; k < nI4; k += 4) {
-        s0 += X[xBase + k] * lW[wBase + k];
-        s1 += X[xBase + k + 1] * lW[wBase + k + 1];
-        s2 += X[xBase + k + 2] * lW[wBase + k + 2];
-        s3 += X[xBase + k + 3] * lW[wBase + k + 3];
-      }
-      let sum = s0 + s1 + s2 + s3;
-      for (; k < nI; k++) sum += X[xBase + k] * lW[wBase + k];
-      cached[cBase + j] = sum;
-    }
-  }
-
-  // 3. ArcEager StateC
   const heads = new Int32Array(T).fill(-1);
-  const stack = [];
-  const rebuffer = [];
-  let bi = 0;
-  const unshiftable = new Uint8Array(T);
-  const sentStarts = new Uint8Array(T); // 1 = is_sent_start, 2 = cannot_sent_start
-  for (let i = 0; i < T; i++) {
-    if (tokens[i].sentStart === 1) sentStarts[i] = 1;
-    else if (tokens[i].sentStart === -1) sentStarts[i] = 2;
-  }
-  // leftArcs[head] = [{head, child, label}, ...], rightArcs[head] = [...]
-  const leftArcs = Array.from({ length: T }, () => []);
-  const rightArcs = Array.from({ length: T }, () => []);
+  const stack = new Int32Array(T + 8);
+  const rebuf = new Int32Array(T + 8);
+  const unsh = new Uint8Array(T);
+  const sent = new Uint8Array(T);
+  for (let i = 0; i < T; i++) sent[i] = tokens[i].sentStart === 1 ? 1 : tokens[i].sentStart === -1 ? 2 : 0;
 
-  const S = idx => (idx < 0 || idx >= stack.length ? -1 : stack[stack.length - 1 - idx]);
-  const B = idx => {
-    if (idx < 0) return -1;
-    if (idx < rebuffer.length) return rebuffer[rebuffer.length - 1 - idx];
-    const pos = bi + (idx - rebuffer.length);
-    return pos >= T ? -1 : pos;
-  };
-  const bufLen = () => (T - bi) + rebuffer.length;
-  const isSentStart = w => (w >= 0 && w < T ? sentStarts[w] === 1 : false);
-  const cannotSentStart = w => (w >= 0 && w < T ? sentStarts[w] === 2 : false);
-  const nthChild = (arrs, head, idx) => {
-    if (head < 0 || head >= T || idx < 1) return -1;
-    const list = arrs[head];
-    let count = 0;
-    for (let i = list.length - 1; i >= 0; i--) {
-      if (list[i].child !== -1) {
-        count++;
-        if (count === idx) return list[i].child;
-      }
+  const maxSteps = T * 8 + 64;
+  const lHead = new Int32Array(T).fill(-1);
+  const rHead = new Int32Array(T).fill(-1);
+  const arcNext = new Int32Array(maxSteps);
+  const arcChild = new Int32Array(maxSteps);
+  const arcLbl = new Int32Array(maxSteps);
+  const cached37 = new Float32Array(T * 5 * 128);
+  const computed37 = new Uint8Array(T * 5);
+  const stateVec = new Float32Array(128);
+  const hidden = new Float32Array(64);
+  const scores = new Float32Array(nMoves8);
+  const ctxIds = new Int32Array(8);
+  const validMT = new Uint8Array(5);
+
+  let sp = 0, rp = 0, bi = 0, arcN = 0, guard = 0;
+  const firstChild = (arr, h) => {
+    if (h < 0 || h >= T) return -1;
+    for (let idx = arr[h]; idx !== -1; idx = arcNext[idx]) {
+      if (arcChild[idx] !== -1) return arcChild[idx];
     }
     return -1;
   };
-  const delArc = (h, c) => {
-    const list = h > c ? leftArcs[h] : rightArcs[h];
-    if (!list.length) return;
-    const last = list[list.length - 1];
-    if (last.head === h && last.child === c) {
-      list.pop();
-      return;
-    }
-    for (let i = 0; i < list.length - 1; i++) {
-      if (list[i].head === h && list[i].child === c) {
-        list[i].head = -1;
-        list[i].child = -1;
-        list[i].label = '';
-        break;
+  const addArc = (h, c, clsIdx) => {
+    const oldH = heads[c];
+    if (oldH >= 0) {
+      const oldArr = oldH > c ? lHead : rHead;
+      const top = oldArr[oldH];
+      if (top !== -1) {
+        if (arcChild[top] === c) oldArr[oldH] = arcNext[top];
+        else {
+          for (let idx = arcNext[top]; idx !== -1; idx = arcNext[idx]) {
+            if (arcChild[idx] === c) { arcChild[idx] = -1; break; }
+          }
+        }
       }
     }
-  };
-  const addArc = (h, c, label) => {
-    if (heads[c] >= 0) delArc(heads[c], c);
-    const arc = { head: h, child: c, label };
-    if (h > c) leftArcs[h].push(arc);
-    else rightArcs[h].push(arc);
+    const arr = h > c ? lHead : rHead;
+    arcNext[arcN] = arr[h];
+    arcChild[arcN] = c;
+    arcLbl[arcN] = clsIdx;
+    arr[h] = arcN++;
     heads[c] = h;
   };
-  const push = () => {
-    let b0;
-    if (rebuffer.length) b0 = rebuffer.pop();
-    else { b0 = bi; bi++; }
-    stack.push(b0);
-  };
-  const unshift = () => {
-    const s0 = stack.pop();
-    unshiftable[s0] = 1;
-    rebuffer.push(s0);
-  };
 
-  const ctxIds = new Int32Array(nF);
-  const stateVec = new Float32Array(strideF);
-  const hidden = new Float32Array(nO);
-  const scores = new Float32Array(nMoves);
-  const validMoveType = new Uint8Array(5);
-  const lB = lower.b;
-  const lPad = lower.pad;
-  const uW = upper.W;
-  const uB = upper.b;
+  while ((sp > 0 || bi < T || rp > 0) && guard++ < maxSteps) {
+    const bLen = (T - bi) + rp;
+    const b0 = rp > 0 ? rebuf[rp - 1] : (bi < T ? bi : -1);
+    const b1 = rp > 1 ? rebuf[rp - 2] : (rp === 1 ? (bi < T ? bi : -1) : (bi + 1 < T ? bi + 1 : -1));
+    const s0 = sp > 0 ? stack[sp - 1] : -1;
+    const s1 = sp > 1 ? stack[sp - 2] : -1;
+    const s2 = sp > 2 ? stack[sp - 3] : -1;
 
-  let guard = 0;
-  const maxSteps = T * 8 + 64;
-  while ((stack.length > 0 || bufLen() > 0) && guard++ < maxSteps) {
-    const b0 = B(0), b1 = B(1), s0 = S(0), s1 = S(1), s2 = S(2);
-    ctxIds[0] = b0;
-    ctxIds[1] = b1;
-    ctxIds[2] = s0;
-    ctxIds[3] = s1;
-    ctxIds[4] = s2;
-    ctxIds[5] = nthChild(leftArcs, b0, 1);
-    ctxIds[6] = nthChild(leftArcs, s0, 1);
-    ctxIds[7] = nthChild(rightArcs, s0, 1);
+    validMT[0] = (sp === 0) ? 1 : (bLen < 2 || (b0 >= 0 && (sent[b0] === 1 || unsh[b0]))) ? 0 : 1;
+    validMT[1] = (sp === 0) ? 0 : (bLen === 0) ? 1 : (sp === 1 && b0 >= 0 && sent[b0] === 2) ? 0 : 1;
+    validMT[2] = (sp === 0 || bLen === 0 || (b0 >= 0 && sent[b0] === 1)) ? 0 : 1;
+    validMT[3] = validMT[2];
+    validMT[4] = (bLen < 2 || b1 !== b0 + 1 || (b1 >= 0 && sent[b1] !== 0)) ? 0 : 1;
 
-    stateVec.set(lB);
-    for (let f = 0; f < nF; f++) {
+    ctxIds[0] = b0; ctxIds[1] = b1; ctxIds[2] = s0; ctxIds[3] = s1; ctxIds[4] = s2;
+    ctxIds[5] = firstChild(lHead, b0);
+    ctxIds[6] = firstChild(lHead, s0);
+    ctxIds[7] = firstChild(rHead, s0);
+
+    stateVec.set(W.lB);
+    for (let f = 0; f < 8; f++) {
       const id = ctxIds[f];
-      const fOff = f * strideF;
       if (id < 0) {
-        for (let j = 0; j < strideF; j++) stateVec[j] += lPad[fOff + j];
+        const pOff = f * 128;
+        for (let j = 0; j < 128; j++) stateVec[j] += W.lPad[pOff + j];
+      } else if (f < 3) {
+        const base = (cTokOff + id) * 384 + f * 128;
+        for (let j = 0; j < 128; j++) stateVec[j] += cached02[base + j];
       } else {
-        const base = id * strideTok + fOff;
-        for (let j = 0; j < strideF; j++) stateVec[j] += cached[base + j];
+        const slot = id * 5 + (f - 3);
+        const dstBase = slot * 128;
+        if (!computed37[slot]) {
+          computed37[slot] = 1;
+          const xBase = (xTokOff + id) * 64;
+          const wFeatBase = (f - 3) * 128 * 64;
+          for (let nb = 0; nb < 128; nb += 8) {
+            let c0 = 0, c1 = 0, c2 = 0, c3 = 0, c4 = 0, c5 = 0, c6 = 0, c7 = 0;
+            let pB = wFeatBase + (nb >> 3) * 64 * 8;
+            for (let k = 0; k < 64; k++) {
+              const a = X64[xBase + k];
+              c0 += a * W.pre37W[pB]; c1 += a * W.pre37W[pB + 1]; c2 += a * W.pre37W[pB + 2]; c3 += a * W.pre37W[pB + 3];
+              c4 += a * W.pre37W[pB + 4]; c5 += a * W.pre37W[pB + 5]; c6 += a * W.pre37W[pB + 6]; c7 += a * W.pre37W[pB + 7];
+              pB += 8;
+            }
+            cached37[dstBase + nb] = c0; cached37[dstBase + nb + 1] = c1; cached37[dstBase + nb + 2] = c2; cached37[dstBase + nb + 3] = c3;
+            cached37[dstBase + nb + 4] = c4; cached37[dstBase + nb + 5] = c5; cached37[dstBase + nb + 6] = c6; cached37[dstBase + nb + 7] = c7;
+          }
+        }
+        for (let j = 0; j < 128; j++) stateVec[j] += cached37[dstBase + j];
       }
     }
-    for (let o = 0; o < nO; o++) {
+    for (let o = 0; o < 64; o++) {
       const a = stateVec[o * 2], bVal = stateVec[o * 2 + 1];
       hidden[o] = a >= bVal ? a : bVal;
     }
+    jsGemmPacked(hidden, W.uWp, W.uB, scores, 1, nMoves8, 64, 64, nMoves8);
 
-    // Valid action types: 0=SHIFT, 1=REDUCE, 2=LEFT, 3=RIGHT, 4=BREAK
-    const sDepth = stack.length;
-    const bLen = bufLen();
-    validMoveType[0] = (sDepth === 0) ? 1 : (bLen < 2 || isSentStart(b0) || unshiftable[b0]) ? 0 : 1;
-    validMoveType[1] = (sDepth === 0) ? 0 : (bLen === 0) ? 1 : (sDepth === 1 && cannotSentStart(b0)) ? 0 : 1;
-    validMoveType[2] = (sDepth === 0 || bLen === 0 || isSentStart(b0)) ? 0 : 1;
-    validMoveType[3] = (sDepth === 0 || bLen === 0 || isSentStart(b0)) ? 0 : 1;
-    validMoveType[4] = (bLen < 2 || b1 !== b0 + 1 || isSentStart(b1) || cannotSentStart(b1)) ? 0 : 1;
-
-    // Score only valid moves (identical argmax, saves work)
-    let bestClass = -1;
-    let bestScore = -Infinity;
+    let bestClass = -1, bestScore = -Infinity;
     for (let c = 0; c < nMoves; c++) {
       const mv = moves[c];
-      if (!validMoveType[mv.move]) continue;
+      if (!validMT[mv.move]) continue;
       if (mv.label === 'subtok' && (mv.move === 2 || mv.move === 3) && s0 !== b0 - 1) continue;
       if (unseenSet.size && unseenSet.has(c)) continue;
-      let sum = uB[c];
-      const wBase = c * nO;
-      for (let k = 0; k < nO; k++) sum += uW[wBase + k] * hidden[k];
-      scores[c] = sum;
-      if (bestClass === -1 || sum > bestScore) {
-        bestScore = sum;
-        bestClass = c;
-      }
+      const sc = scores[c];
+      if (bestClass === -1 || sc > bestScore) { bestScore = sc; bestClass = c; }
     }
-    if (bestClass === -1) break;
-
-    const chosen = moves[bestClass];
-    if (chosen.move === 0) {
-      push();
-    } else if (chosen.move === 1) {
-      if (heads[s0] >= 0 || stack.length === 1) stack.pop();
-      else unshift();
-    } else if (chosen.move === 2) {
-      addArc(b0, s0, chosen.label);
-      if (b0 >= 0) unshiftable[b0] = 0;
-      stack.pop();
-    } else if (chosen.move === 3) {
-      addArc(s0, b0, chosen.label);
-      push();
-    } else {
-      sentStarts[b1] = 1;
-    }
+    if (bestClass < 0) break;
+    const mv = moves[bestClass].move;
+    if (mv === 0) stack[sp++] = rp > 0 ? rebuf[--rp] : bi++;
+    else if (mv === 1) { if (heads[s0] >= 0 || sp === 1) sp--; else { const x = stack[--sp]; unsh[x] = 1; rebuf[rp++] = x; } }
+    else if (mv === 2) { addArc(b0, s0, bestClass); if (b0 >= 0) unsh[b0] = 0; sp--; }
+    else if (mv === 3) { addArc(s0, b0, bestClass); stack[sp++] = rp > 0 ? rebuf[--rp] : bi++; }
+    else sent[b1] = 1;
   }
 
-  // 4. Write arcs to tokens (ArcEager.set_annotations)
-  for (let i = 0; i < T; i++) {
-    tokens[i].head = i;
-    tokens[i].dep = 'ROOT';
-  }
+  for (let i = 0; i < T; i++) { tokens[i].head = i; tokens[i].dep = 'ROOT'; }
   for (let h = 0; h < T; h++) {
-    for (const arc of leftArcs[h]) {
-      if (arc.head !== -1 && arc.child !== -1) {
-        tokens[arc.child].head = arc.head;
-        tokens[arc.child].dep = arc.label;
-      }
+    for (let idx = lHead[h]; idx !== -1; idx = arcNext[idx]) {
+      const c = arcChild[idx];
+      if (c !== -1) { tokens[c].head = h; tokens[c].dep = moves[arcLbl[idx]].label; }
     }
-    for (const arc of rightArcs[h]) {
-      if (arc.head !== -1 && arc.child !== -1) {
-        tokens[arc.child].head = arc.head;
-        tokens[arc.child].dep = arc.label;
-      }
+    for (let idx = rHead[h]; idx !== -1; idx = arcNext[idx]) {
+      const c = arcChild[idx];
+      if (c !== -1) { tokens[c].head = h; tokens[c].dep = moves[arcLbl[idx]].label; }
     }
   }
-  for (let i = 0; i < T; i++) {
-    if (tokens[i].head === i) tokens[i].dep = 'ROOT';
-  }
-
+  for (let i = 0; i < T; i++) if (tokens[i].head === i) tokens[i].dep = 'ROOT';
   setChildrenFromHeads(tokens);
   deprojectivize(tokens);
+}
+
+/* --- Factorized Exact Token-Init Cache (Q1) --- */
+
+function fillTokenInitBatch(model, allTokens) {
+  const { tokInitCache, colCache, embeds, initBase, initLnG, initLnB, symbols, wasmRT } = model;
+  const missCols = [[], [], [], []];
+  const missColSeen = [new Set(), new Set(), new Set(), new Set()];
+  const missToks = [];
+  const missTokSeen = new Set();
+
+  for (let i = 0; i < allTokens.length; i++) {
+    const tok = allTokens[i];
+    const tkey = `${tok.norm}\0${tok.prefix}\0${tok.suffix}\0${tok.shape}\0${tok.spacy ? 1 : 0}\0${tok.isSpace ? 1 : 0}`;
+    tok._tkey = tkey;
+    if (tokInitCache.has(tkey) || missTokSeen.has(tkey)) continue;
+    missTokSeen.add(tkey);
+    missToks.push({ tkey, norm: tok.norm, pre: tok.prefix, suf: tok.suffix, shape: tok.shape, baseIdx: (tok.spacy ? 2 : 0) | (tok.isSpace ? 1 : 0) });
+    const v0 = tok.norm, v1 = tok.prefix, v2 = tok.suffix, v3 = tok.shape;
+    if (!colCache[0].has(v0) && !missColSeen[0].has(v0)) { missColSeen[0].add(v0); missCols[0].push(v0); }
+    if (!colCache[1].has(v1) && !missColSeen[1].has(v1)) { missColSeen[1].add(v1); missCols[1].push(v1); }
+    if (!colCache[2].has(v2) && !missColSeen[2].has(v2)) { missColSeen[2].add(v2); missCols[2].push(v2); }
+    if (!colCache[3].has(v3) && !missColSeen[3].has(v3)) { missColSeen[3].add(v3); missCols[3].push(v3); }
+  }
+  if (!missToks.length) return;
+
+  if (wasmRT) {
+    const rt = wasmRT;
+    const { gemm_packed_4x8, murmur64a_mem, murmur3_u64_mem } = rt.exports;
+    const pHash = rt.sl.pHashBuf;
+    const pId = pHash, pOut16 = pHash + 16, pUtf8 = pHash + 32;
+    const pId4 = pId >> 2, pOut4 = pOut16 >> 2;
+    const idU32Cache = model.stringIdU32Cache;
+    const capT = rt.sl.capT;
+
+    const hashToId = str => {
+      if (!str) { rt.wu32[pId4] = 0; rt.wu32[pId4 + 1] = 0; return; }
+      let pair = idU32Cache.get(str);
+      if (pair) { rt.wu32[pId4] = pair[0]; rt.wu32[pId4 + 1] = pair[1]; return; }
+      const sym = symbols[str];
+      if (sym !== undefined) {
+        const big = BigInt(sym);
+        const lo = Number(big & MASK32), hi = Number((big >> 32n) & MASK32);
+        pair = [lo, hi];
+      } else {
+        let isAscii = str.length <= 4000;
+        if (isAscii) {
+          for (let i = 0; i < str.length; i++) {
+            const c = str.charCodeAt(i);
+            if (c >= 128) { isAscii = false; break; }
+            rt.wu8[pUtf8 + i] = c;
+          }
+        }
+        if (isAscii) {
+          murmur64a_mem(pUtf8, str.length, pId);
+          pair = [rt.wu32[pId4], rt.wu32[pId4 + 1]];
+        } else {
+          const utf8 = encodeUtf8(str);
+          if (utf8.length <= 4000) {
+            rt.wu8.set(utf8, pUtf8);
+            murmur64a_mem(pUtf8, utf8.length, pId);
+            pair = [rt.wu32[pId4], rt.wu32[pId4 + 1]];
+          } else {
+            const big = murmurHash64A(utf8, 1n);
+            pair = [Number(big & MASK32), Number((big >> 32n) & MASK32)];
+          }
+        }
+      }
+      if (idU32Cache.size < 65536) idU32Cache.set(str, pair);
+      rt.wu32[pId4] = pair[0]; rt.wu32[pId4 + 1] = pair[1];
+    };
+
+    for (let c = 0; c < 4; c++) {
+      const list = missCols[c];
+      if (!list.length) continue;
+      const { nV, seed, E } = embeds[c];
+      const pW = rt.ptr(`init_Wcol_${c}`);
+      const pInitIn = rt.sl.pInitIn, pInitOut = rt.sl.pInitOut;
+      const inBase = pInitIn >> 2, outBase = pInitOut >> 2;
+      for (let s = 0; s < list.length; s += capT) {
+        const m = Math.min(capT, list.length - s);
+        for (let r = 0; r < m; r++) {
+          hashToId(list[s + r]);
+          murmur3_u64_mem(pId, seed, pOut16);
+          const r0 = (rt.wu32[pOut4] % nV) * 96;
+          const r1 = (rt.wu32[pOut4 + 1] % nV) * 96;
+          const r2 = (rt.wu32[pOut4 + 2] % nV) * 96;
+          const r3 = (rt.wu32[pOut4 + 3] % nV) * 96;
+          const dst = inBase + r * 96;
+          for (let j = 0; j < 96; j++) rt.wf32[dst + j] = E[r0 + j] + E[r1 + j] + E[r2 + j] + E[r3 + j];
+        }
+        gemm_packed_4x8(pInitIn, pW, 0, pInitOut, m, 288, 96, 96 * 4, 288 * 4);
+        for (let r = 0; r < m; r++) {
+          const v = new Float32Array(288);
+          v.set(rt.wf32.subarray(outBase + r * 288, outBase + (r + 1) * 288));
+          colCache[c].set(list[s + r], v);
+        }
+      }
+    }
+  } else {
+    const hashes = new Uint32Array(4);
+    for (let c = 0; c < 4; c++) {
+      const list = missCols[c];
+      if (!list.length) continue;
+      const { nV, seed, E } = embeds[c];
+      const Wcol = model.jsWeights.initWcol[c];
+      const m = list.length;
+      const inp = new Float32Array(m * 96);
+      const out = new Float32Array(m * 288);
+      for (let r = 0; r < m; r++) {
+        const id = getStringId(list[r], symbols, model.stringIdCache);
+        murmurHash3_x86_128_uint64(id, seed, hashes, 0);
+        const r0 = (hashes[0] % nV) * 96, r1 = (hashes[1] % nV) * 96;
+        const r2 = (hashes[2] % nV) * 96, r3 = (hashes[3] % nV) * 96;
+        const dst = r * 96;
+        for (let j = 0; j < 96; j++) inp[dst + j] = E[r0 + j] + E[r1 + j] + E[r2 + j] + E[r3 + j];
+      }
+      jsGemmPacked(inp, Wcol, null, out, m, 288, 96, 96, 288);
+      for (let r = 0; r < m; r++) colCache[c].set(list[r], out.slice(r * 288, (r + 1) * 288));
+    }
+  }
+
+  const tmp96 = new Float32Array(96);
+  for (let i = 0; i < missToks.length; i++) {
+    const mt = missToks[i];
+    const bV = initBase[mt.baseIdx];
+    const v0 = colCache[0].get(mt.norm);
+    const v1 = colCache[1].get(mt.pre);
+    const v2 = colCache[2].get(mt.suf);
+    const v3 = colCache[3].get(mt.shape);
+    let sum = 0;
+    for (let o = 0; o < 96; o++) {
+      const ix = o * 3;
+      const p0 = bV[ix] + v0[ix] + v1[ix] + v2[ix] + v3[ix];
+      const p1 = bV[ix + 1] + v0[ix + 1] + v1[ix + 1] + v2[ix + 1] + v3[ix + 1];
+      const p2 = bV[ix + 2] + v0[ix + 2] + v1[ix + 2] + v2[ix + 2] + v3[ix + 2];
+      const m = p0 >= p1 ? (p0 >= p2 ? p0 : p2) : (p1 >= p2 ? p1 : p2);
+      tmp96[o] = m;
+      sum += m;
+    }
+    const mu = sum * (1 / 96);
+    let sq = 0;
+    for (let o = 0; o < 96; o++) { const d = tmp96[o] - mu; sq += d * d; }
+    const inv = 1 / Math.sqrt(sq * (1 / 96) + 1e-8);
+    const out96 = new Float32Array(96);
+    for (let o = 0; o < 96; o++) out96[o] = (tmp96[o] - mu) * inv * initLnG[o] + initLnB[o];
+    tokInitCache.set(mt.tkey, out96);
+  }
+}
+
+/* --- Batched Multi-Paragraph Neural Pipeline (WASM SIMD128+FMA / JS) --- */
+
+function runBatchDocs(model, items) {
+  const allTokens = [];
+  for (let i = 0; i < items.length; i++) {
+    const toks = items[i].tokens;
+    for (let j = 0; j < toks.length; j++) allTokens.push(toks[j]);
+  }
+  if (!allTokens.length) return;
+  fillTokenInitBatch(model, allTokens);
+
+  const BATCH_TARGET_T = 1024;
+  const lang = model.language;
+  const tg = model.tagger;
+  const nLab = tg.nO;
+  const tagN8 = tg.n8;
+  const moves = model.parser.moves;
+  const wasmRT = model.wasmRT;
+
+  let idx = 0;
+  while (idx < items.length) {
+    const batch = [];
+    // Each para occupies T + 7 rows in seq (left 3 pad + T tokens + right 3 pad + 1 shared zero sentinel), plus 1 leading sentinel at row 0.
+    let totalSeqRows = 1;
+    let totalToks = 0;
+    let maxParaT = 0;
+    while (idx < items.length) {
+      const T = items[idx].tokens.length;
+      if (!T) { idx++; continue; }
+      if (batch.length && (totalToks + T > BATCH_TARGET_T || totalSeqRows + T + 7 > 1270)) break;
+      batch.push({ item: items[idx], seqBase: totalSeqRows, tokStart: totalToks, T });
+      totalSeqRows += T + 7;
+      totalToks += T;
+      if (T > maxParaT) maxParaT = T;
+      idx++;
+    }
+    if (!batch.length) break;
+
+    if (wasmRT) {
+      const rt = wasmRT;
+      rt.ensureCapacity(totalToks, totalSeqRows + 2, maxParaT);
+      const { gemm_packed_4x8, gemm_maxout3_4x8_indexed, layernorm_residual_96_indexed, arc_eager_run } = rt.exports;
+      const sl = rt.sl;
+      const wf32 = rt.wf32, wi32 = rt.wi32, wu8 = rt.wu8;
+      const seqF = sl.pSeq >> 2;
+      wf32.fill(0, seqF, seqF + (totalSeqRows + 1) * 96);
+      for (let bi = 0; bi < batch.length; bi++) {
+        const b = batch[bi], toks = b.item.tokens, tokRow0 = b.seqBase + 3;
+        for (let t = 0; t < b.T; t++) {
+          wf32.set(model.tokInitCache.get(toks[t]._tkey), seqF + (tokRow0 + t) * 96);
+        }
+      }
+
+      // 4 residual layers with exact layer-wise pad shrinkage (keepPad = 3, 2, 1, 0)
+      // Para tokens sit at seqBase+3 .. seqBase+2+T; row seqBase-1 is leading zero sentinel, row seqBase+6+T is trailing zero sentinel!
+      const rowIdxBase = sl.pRowIdx >> 2;
+      for (let l = 0; l < 4; l++) {
+        const keep = 3 - l;
+        let mCount = 0;
+        for (let bi = 0; bi < batch.length; bi++) {
+          const b = batch[bi];
+          const rStart = b.seqBase + 3 - keep;
+          const rEnd = b.seqBase + 3 + b.T + keep;
+          for (let r = rStart; r < rEnd; r++) wi32[rowIdxBase + mCount++] = r;
+        }
+        gemm_maxout3_4x8_indexed(sl.pSeq, rt.ptr(`L${l}_W`), rt.ptr(`L${l}_b`), sl.pOut, sl.pRowIdx, mCount, 96, 288);
+        // On final layer (l===3), write directly to compacted pTokVecs!
+        layernorm_residual_96_indexed(sl.pSeq, sl.pOut, rt.ptr(`L${l}_ln_G`), rt.ptr(`L${l}_ln_b`), sl.pRowIdx, mCount, l === 3 ? sl.pTokVecs : 0);
+      }
+
+      // Tagger / Morphologizer
+      gemm_packed_4x8(sl.pTokVecs, rt.ptr('tagger_W'), rt.ptr('tagger_b'), sl.pTagOut, totalToks, tagN8, 96, 96 * 4, tagN8 * 4);
+      const tagBase = sl.pTagOut >> 2;
+      for (let bi = 0; bi < batch.length; bi++) {
+        const b = batch[bi], toks = b.item.tokens;
+        for (let t = 0; t < b.T; t++) {
+          const row = tagBase + (b.tokStart + t) * tagN8;
+          let best = 0, bs = -Infinity;
+          for (let o = 0; o < nLab; o++) {
+            const v = wf32[row + o];
+            if (v > bs) { bs = v; best = o; }
+          }
+          if (tg.kind === 'tagger') toks[t].tag = tg.labels[best];
+          else {
+            const pm = tg.parsedMorphs[best];
+            if (pm.pos) toks[t].pos = pm.pos;
+            toks[t].morph = pm.morph;
+          }
+        }
+      }
+
+      // Parser: tok2vec_to_lower + eager f0..f2 precompAffine (f3..f7 computed lazily inside WASM arc_eager_run!)
+      gemm_packed_4x8(sl.pTokVecs, rt.ptr('parser_t2l_W'), rt.ptr('parser_t2l_b'), sl.pX64, totalToks, 64, 96, 96 * 4, 64 * 4);
+      gemm_packed_4x8(sl.pX64, rt.ptr('parser_pre02_W'), 0, sl.pCached02, totalToks, 384, 64, 64 * 4, 384 * 4);
+
+      const pHeads4 = sl.pHeads >> 2, pDep4 = sl.pDepCls >> 2;
+      for (let bi = 0; bi < batch.length; bi++) {
+        const b = batch[bi], toks = b.item.tokens, T = b.T;
+        if (lang === 'en') readingEraSentences(toks);
+        for (let t = 0; t < T; t++) wu8[sl.pSentStarts + t] = toks[t].sentStart === 1 ? 1 : toks[t].sentStart === -1 ? 2 : 0;
+        arc_eager_run(T, sl.pX64 + b.tokStart * 256, sl.pCached02 + b.tokStart * 1536, sl.pAeCfg);
+        for (let t = 0; t < T; t++) {
+          toks[t].head = wi32[pHeads4 + t];
+          const cls = wi32[pDep4 + t];
+          toks[t].dep = cls < 0 ? 'ROOT' : moves[cls].label;
+        }
+        setChildrenFromHeads(toks);
+        deprojectivize(toks);
+        runAttributeRuler(model, toks);
+      }
+    } else {
+      // Tier 3 Pure-JS Packed Path
+      const W = model.jsWeights;
+      const seq = new Float32Array((totalSeqRows + 1) * 96);
+      const out = new Float32Array((totalSeqRows + 1) * 96);
+      const rowIdx = new Int32Array(totalSeqRows + 1);
+      const tokVecs = new Float32Array(totalToks * 96);
+      for (let bi = 0; bi < batch.length; bi++) {
+        const b = batch[bi], toks = b.item.tokens, tokRow0 = b.seqBase + 3;
+        for (let t = 0; t < b.T; t++) seq.set(model.tokInitCache.get(toks[t]._tkey), (tokRow0 + t) * 96);
+      }
+      for (let l = 0; l < 4; l++) {
+        const keep = 3 - l;
+        let mCount = 0;
+        for (let bi = 0; bi < batch.length; bi++) {
+          const b = batch[bi];
+          const rStart = b.seqBase + 3 - keep, rEnd = b.seqBase + 3 + b.T + keep;
+          for (let r = rStart; r < rEnd; r++) rowIdx[mCount++] = r;
+        }
+        const L = W.layers[l];
+        jsMaxout3Indexed(seq, L.W, L.b, out, rowIdx, mCount, 96, 288);
+        jsLayerNormResidual96Indexed(seq, out, L.lnG, L.lnB, rowIdx, mCount, l === 3 ? tokVecs : null);
+      }
+      const tagOut = new Float32Array(totalToks * tagN8);
+      jsGemmPacked(tokVecs, W.taggerW, W.taggerB, tagOut, totalToks, tagN8, 96, 96, tagN8);
+      for (let bi = 0; bi < batch.length; bi++) {
+        const b = batch[bi], toks = b.item.tokens;
+        for (let t = 0; t < b.T; t++) {
+          const row = (b.tokStart + t) * tagN8;
+          let best = 0, bs = -Infinity;
+          for (let o = 0; o < nLab; o++) { const v = tagOut[row + o]; if (v > bs) { bs = v; best = o; } }
+          if (tg.kind === 'tagger') toks[t].tag = tg.labels[best];
+          else { const pm = tg.parsedMorphs[best]; if (pm.pos) toks[t].pos = pm.pos; toks[t].morph = pm.morph; }
+        }
+      }
+      const X64 = new Float32Array(totalToks * 64);
+      const cached02 = new Float32Array(totalToks * 384);
+      jsGemmPacked(tokVecs, W.t2lW, W.t2lB, X64, totalToks, 64, 96, 96, 64);
+      jsGemmPacked(X64, W.pre02W, null, cached02, totalToks, 384, 64, 64, 384);
+      for (let bi = 0; bi < batch.length; bi++) {
+        const b = batch[bi], toks = b.item.tokens;
+        if (lang === 'en') readingEraSentences(toks);
+        jsArcEagerRun(model, toks, X64, b.tokStart, cached02, b.tokStart);
+        runAttributeRuler(model, toks);
+      }
+    }
+  }
 }
 
 function setChildrenFromHeads(tokens) {
@@ -1318,26 +2829,53 @@ function tokenMatchesSpec(tok, checks) {
 }
 
 function runAttributeRuler(model, tokens) {
-  const rules = model.attributeRuler;
-  if (!rules || !rules.length) return;
+  const stages = model.arStages;
+  if (!stages || !stages.length) return;
   const T = tokens.length;
-  for (let r = 0; r < rules.length; r++) {
-    const rule = rules[r];
-    for (let p = 0; p < rule.patterns.length; p++) {
-      const pat = rule.patterns[p];
-      const plen = pat.length;
-      for (let i = 0; i <= T - plen; i++) {
-        let ok = true;
-        for (let k = 0; k < plen; k++) {
-          if (!tokenMatchesSpec(tokens[i + k], pat[k])) { ok = false; break; }
+  for (let s = 0; s < stages.length; s++) {
+    const st = stages[s];
+    if (st.kind === 'single') {
+      const { indexKey, bucketMap, fallback, mutatesKey } = st;
+      const bl = fallback.length;
+      for (let i = 0; i < T; i++) {
+        const tok = tokens[i];
+        let bk = indexKey ? bucketMap.get(indexKey === 'TAG' ? tok.tag : tok.pos) : null;
+        let a = 0, b = 0, al = bk ? bk.length : 0;
+        while (a < al || b < bl) {
+          const it = (b >= bl || (a < al && bk[a].rIdx < fallback[b].rIdx)) ? bk[a++] : fallback[b++];
+          if (tokenMatchesSpec(tok, it.checks)) {
+            const prevKey = mutatesKey ? (indexKey === 'TAG' ? tok.tag : tok.pos) : null;
+            if (it.attrs.POS !== undefined) tok.pos = it.attrs.POS;
+            if (it.attrs.TAG !== undefined) tok.tag = it.attrs.TAG;
+            if (it.parsedMorph !== null) tok.morph = it.parsedMorph;
+            if (mutatesKey) {
+              const curKey = indexKey === 'TAG' ? tok.tag : tok.pos;
+              if (curKey !== prevKey) {
+                bk = bucketMap.get(curKey);
+                al = bk ? bk.length : 0;
+                a = 0;
+                while (a < al && bk[a].rIdx <= it.rIdx) a++;
+              }
+            }
+          }
         }
-        if (ok) {
-          const target = tokens[i + rule.index];
-          if (target) {
-            if (rule.attrs.POS !== undefined) target.pos = rule.attrs.POS;
-            if (rule.attrs.TAG !== undefined) target.tag = rule.attrs.TAG;
-            if (rule.attrs.MORPH !== undefined) {
-              target.morph = parseMorphString(rule.attrs.MORPH);
+      }
+    } else {
+      const rule = st.rule;
+      for (let p = 0; p < rule.patterns.length; p++) {
+        const pat = rule.patterns[p];
+        const plen = pat.length;
+        for (let i = 0; i <= T - plen; i++) {
+          let ok = true;
+          for (let k = 0; k < plen; k++) {
+            if (!tokenMatchesSpec(tokens[i + k], pat[k])) { ok = false; break; }
+          }
+          if (ok) {
+            const target = tokens[i + rule.index];
+            if (target) {
+              if (rule.attrs.POS !== undefined) target.pos = rule.attrs.POS;
+              if (rule.attrs.TAG !== undefined) target.tag = rule.attrs.TAG;
+              if (rule.parsedMorph !== null) target.morph = rule.parsedMorph;
             }
           }
         }
@@ -1376,15 +2914,8 @@ function getSents(tokens) {
 
 function parseDoc(model, text) {
   const tokens = tokenize(model, text);
-  if (tokens.length > 0) {
-    const tokvecs = runTok2Vec(model, tokens);
-    runTaggerOrMorph(model, tokens, tokvecs);
-    if (model.language === 'en') readingEraSentences(tokens);
-    runParser(model, tokens, tokvecs);
-    runAttributeRuler(model, tokens);
-  }
+  if (tokens.length > 0) runBatchDocs(model, [{ tokens }]);
   const sents = getSents(tokens);
-  // Attach sentStartIndex to each token for O(1) token.sent.start
   for (let s = 0; s < sents.length; s++) {
     for (let i = sents[s].start; i < sents[s].end; i++) {
       tokens[i].sentStartIdx = sents[s].start;
@@ -1516,7 +3047,13 @@ function readingCuts(doc, chains, language = 'en') {
       protectedSpans.push([token.idx, last.endIdx]);
     }
 
-    const inside = pos => protectedSpans.some(([a, b]) => a < pos && pos < b);
+    const inside = pos => {
+      for (let p = 0; p < protectedSpans.length; p++) {
+        const s = protectedSpans[p];
+        if (s[0] < pos && pos < s[1]) return true;
+      }
+      return false;
+    };
 
     for (const pos of structural) {
       if (!inside(pos)) cuts.add(pos);
@@ -1529,16 +3066,26 @@ function readingCuts(doc, chains, language = 'en') {
         cuts.add(pos);
       }
     }
-    const sortedMods = [...modifiers].sort((a, b) => a - b);
-    for (const pos of sortedMods) {
-      if (inside(pos) || !(begin < pos && pos < end)) continue;
-      let left = 0, right = text.length;
-      for (const c of cuts) {
-        if (c < pos && c > left) left = c;
-        if (c > pos && c < right) right = c;
-      }
-      if (size(left, pos) >= MIN_MODIFIER_WORDS && size(pos, right) >= MIN_MODIFIER_WORDS) {
-        cuts.add(pos);
+    if (modifiers.size) {
+      const sortedMods = [...modifiers].sort((a, b) => a - b);
+      const sentCuts = [...cuts].filter(c => c >= begin && c <= end).sort((a, b) => a - b);
+      for (let m = 0; m < sortedMods.length; m++) {
+        const pos = sortedMods[m];
+        if (inside(pos) || !(begin < pos && pos < end)) continue;
+        let lo = 0, hi = sentCuts.length - 1;
+        while (lo <= hi) {
+          const mid = (lo + hi) >> 1;
+          if (sentCuts[mid] < pos) lo = mid + 1;
+          else hi = mid - 1;
+        }
+        const left = hi >= 0 ? sentCuts[hi] : 0;
+        const right = (lo < sentCuts.length && sentCuts[lo] === pos)
+          ? (lo + 1 < sentCuts.length ? sentCuts[lo + 1] : text.length)
+          : (lo < sentCuts.length ? sentCuts[lo] : text.length);
+        if (size(left, pos) >= MIN_MODIFIER_WORDS && size(pos, right) >= MIN_MODIFIER_WORDS) {
+          cuts.add(pos);
+          if (!(lo < sentCuts.length && sentCuts[lo] === pos)) sentCuts.splice(lo, 0, pos);
+        }
       }
     }
   }
@@ -1549,14 +3096,14 @@ function readingCuts(doc, chains, language = 'en') {
   const trailingPunct = ',;:.!?\u2014)]}\u2019\u201d';
   const openQuotes = new Set(['\u201c', '"', '\u2018', '(', '[', '\u00bf', '\u00a1']);
 
+  const sortedCuts = [...cuts].sort((a, b) => a - b);
   const normalized = new Set([0, text.length]);
-  for (let pos of cuts) {
-    if (!pos) continue;
-    let prevCut = 0;
-    for (const c of cuts) if (c < pos && c > prevCut) prevCut = c;
+  for (let i = 1; i < sortedCuts.length; i++) {
+    let pos = sortedCuts[i];
+    const prevCut = sortedCuts[i - 1];
     const prior = text.slice(prevCut, pos).trim().replace(/^[\[\]()]+|[\[\]()]+$/g, '').toLowerCase();
     if (priorSkip.has(prior)) continue;
-    while (pos < text.length && (RE_CHAR_SPACE.test(text[pos]) || trailingPunct.includes(text[pos]))) {
+    while (pos < text.length && (isWsChar(text.charCodeAt(pos), text[pos]) || trailingPunct.includes(text[pos]))) {
       pos++;
     }
     normalized.add(pos);
@@ -1650,7 +3197,7 @@ function orthoWords(tokens, idxIterable) {
   for (let i = 0; i < sorted.length; i++) {
     const idx = sorted[i];
     const tok = tokens[idx];
-    if (!RE_ALNUM.test(tok.text)) continue;
+    if (!(tok.hasAlnum !== undefined ? tok.hasAlnum : RE_ALNUM.test(tok.text))) continue;
     if (tok.dep === 'case' && (tok.text === "'s" || tok.text === '\u2019s' || tok.text === "'" || tok.text === '\u2019')) continue;
     if (prev >= 0 && idx === prev + 2 && (tokens[prev + 1].text === '-' || tokens[prev + 1].text === '\u2013')) {
       prev = idx;
@@ -1673,13 +3220,13 @@ function collectAtomicCore(doc, head, pDepth, excludeDeps) {
     visited.add(tok.i);
     if ((excludeDeps && excludeDeps.has(tok.dep)) ||
         tok.pos === 'SYM' || tok.pos === 'PUNCT' || tok.pos === 'SPACE' || pDepth[tok.i] !== hd) return;
-    if (RE_ALNUM.test(tok.text)) raw.add(tok.i);
+    if (tok.hasAlnum !== undefined ? tok.hasAlnum : RE_ALNUM.test(tok.text)) raw.add(tok.i);
     for (const ch of tok.children) {
       if (pDepth[ch.i] !== hd || (excludeDeps && excludeDeps.has(ch.dep))) continue;
       if (CORE_DEPS.has(ch.dep)) {
         walk(ch);
       } else if (ch.dep === 'case' && (ch.text === "'s" || ch.text === '\u2019s' || ch.text === "'" || ch.text === '\u2019')) {
-        if (RE_ALNUM.test(ch.text)) raw.add(ch.i);
+        if (ch.hasAlnum !== undefined ? ch.hasAlnum : RE_ALNUM.test(ch.text)) raw.add(ch.i);
       }
     }
   }
@@ -1708,7 +3255,7 @@ function collectModGroup(doc, root, pDepth, excludeDeps) {
     visited.add(tok.i);
     if ((excludeDeps && excludeDeps.has(tok.dep)) || pDepth[tok.i] !== hd) { aborted = true; return; }
     if (tok.pos === 'SYM' || tok.pos === 'PUNCT' || tok.pos === 'SPACE') return;
-    if (RE_ALNUM.test(tok.text)) raw.add(tok.i);
+    if (tok.hasAlnum !== undefined ? tok.hasAlnum : RE_ALNUM.test(tok.text)) raw.add(tok.i);
     for (const ch of tok.children) {
       const baseDep = ch.dep.split(':')[0];
       if (pDepth[ch.i] !== hd) continue;
@@ -2277,166 +3824,191 @@ function spanishInput(text) {
   return [normalized.join(''), boundaries];
 }
 
-function analyzeSpanish(model, texts) {
-  const results = [];
-  for (let tIdx = 0; tIdx < texts.length; tIdx++) {
-    const text = texts[tIdx];
-    const [normalized, mapping] = spanishInput(text);
-    const doc = parseDoc(model, normalized);
-    const { tokens, sents } = doc;
-
-    const span = (start, end, extra = {}) => {
-      const a = mapping[start], b = mapping[end];
-      return { start: a, end: b, text: text.slice(a, b), ...extra };
-    };
-
-    const verbs = [];
-    const chains = [];
-    const mainEntries = [];
-    for (let i = 0; i < tokens.length; i++) {
-      const token = tokens[i];
-      const participle = token.pos === 'ADJ' && token.dep === 'amod' && morphHas(token, 'VerbForm', 'Part') &&
-        token.children.some(child =>
-          (child.pos === 'NOUN' || child.pos === 'PROPN' || child.pos === 'PRON') &&
-          (child.dep.split(':')[0] === 'obl' || child.dep.split(':')[0] === 'nmod' || child.dep.split(':')[0] === 'obj') &&
-          child.children.some(c => c.dep === 'case' && c.lower === 'por')
-        );
-      if (token.pos !== 'VERB' && token.pos !== 'AUX' && !participle) continue;
-      const depBase = token.dep.split(':')[0];
-      const headTok = tokens[token.head];
-      if ((depBase === 'aux' || depBase === 'cop') && (headTok.pos === 'VERB' || headTok.pos === 'AUX')) continue;
-
-      const chain = [token, ...token.children.filter(c =>
-        c.dep.split(':')[0] === 'aux' || c.dep === 'cop' || morphHas(c, 'Polarity', 'Neg')
-      )].sort((a, b) => a.i - b.i);
-
-      let finite = chain.some(t => morphHas(t, 'VerbForm', 'Fin'));
-      let ancestor = token;
-      while (!finite && ancestor.dep === 'conj') {
-        ancestor = tokens[ancestor.head];
-        finite = morphHas(ancestor, 'VerbForm', 'Fin') ||
-          ancestor.children.some(c => (c.dep.split(':')[0] === 'aux' || c.dep.split(':')[0] === 'cop') && morphHas(c, 'VerbForm', 'Fin'));
-      }
-      const clauseHead = (depBase === 'cop' || depBase === 'aux') ? headTok : token;
-      let head = clauseHead;
-      while (head.dep === 'conj') head = tokens[head.head];
-      const role = finite ? (head.dep === 'ROOT' ? 'main' : 'subordinate') : 'nonfinite';
-      const explanation = chain.map(t => t.text).join(' ');
-      chains.push([chain[0].idx, chain[chain.length - 1].endIdx]);
-      if (role === 'main') mainEntries.push([clauseHead, token, chain]);
-      for (const part of chain) {
-        verbs.push(span(part.idx, part.endIdx, { role, chain: explanation }));
-      }
+function prepareAndParseBatch(model, texts) {
+  const isEs = model.language === 'es';
+  const items = new Array(texts.length);
+  for (let i = 0; i < texts.length; i++) {
+    const text = texts[i];
+    if (isEs) {
+      const [normalized, mapping] = spanishInput(text);
+      items[i] = { text, normalized, mapping, tokens: tokenize(model, normalized) };
+    } else {
+      const normalized = text.replace(/\u00a0|\u202f/g, ' ');
+      items[i] = { text, normalized, mapping: null, tokens: tokenize(model, normalized) };
     }
-
-    const cuts = readingCuts(doc, chains, 'es');
-    const groups = [];
-    let start = 0;
-    for (let i = 1; i < cuts.length; i++) {
-      const end = cuts[i];
-      if (normalized.slice(start, end).trim()) {
-        groups.push(span(start, end));
-        start = end;
-      }
-    }
-    if (groups.length && start < normalized.length) {
-      groups[groups.length - 1].end = text.length;
-      groups[groups.length - 1].text += text.slice(mapping[start]);
-    }
-
-    const core = extractCore(doc, mainEntries, span, 'es');
-    const signals = extractSignals(doc, span, 'es');
-    results.push({
-      groups,
-      predicates: verbs.sort((a, b) => a.start - b.start),
-      sentences: sents.map(s => span(s.startChar, s.endChar)),
-      core,
-      signals
-    });
   }
+  runBatchDocs(model, items);
+  for (let i = 0; i < items.length; i++) {
+    const tokens = items[i].tokens;
+    const sents = getSents(tokens);
+    for (let s = 0; s < sents.length; s++) {
+      for (let k = sents[s].start; k < sents[s].end; k++) tokens[k].sentStartIdx = sents[s].start;
+    }
+    items[i].doc = { text: items[i].normalized, tokens, sents };
+  }
+  return items;
+}
+
+function buildSpanishBlock(item) {
+  const { text, normalized, mapping, doc } = item;
+  const { tokens, sents } = doc;
+  const span = (start, end, extra = {}) => {
+    const a = mapping[start], b = mapping[end];
+    return { start: a, end: b, text: text.slice(a, b), ...extra };
+  };
+
+  const verbs = [];
+  const chains = [];
+  const mainEntries = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    const participle = token.pos === 'ADJ' && token.dep === 'amod' && morphHas(token, 'VerbForm', 'Part') &&
+      token.children.some(child =>
+        (child.pos === 'NOUN' || child.pos === 'PROPN' || child.pos === 'PRON') &&
+        (child.dep.split(':')[0] === 'obl' || child.dep.split(':')[0] === 'nmod' || child.dep.split(':')[0] === 'obj') &&
+        child.children.some(c => c.dep === 'case' && c.lower === 'por')
+      );
+    if (token.pos !== 'VERB' && token.pos !== 'AUX' && !participle) continue;
+    const depBase = token.dep.split(':')[0];
+    const headTok = tokens[token.head];
+    if ((depBase === 'aux' || depBase === 'cop') && (headTok.pos === 'VERB' || headTok.pos === 'AUX')) continue;
+
+    const chain = [token, ...token.children.filter(c =>
+      c.dep.split(':')[0] === 'aux' || c.dep === 'cop' || morphHas(c, 'Polarity', 'Neg')
+    )].sort((a, b) => a.i - b.i);
+
+    let finite = chain.some(t => morphHas(t, 'VerbForm', 'Fin'));
+    let ancestor = token;
+    while (!finite && ancestor.dep === 'conj') {
+      ancestor = tokens[ancestor.head];
+      finite = morphHas(ancestor, 'VerbForm', 'Fin') ||
+        ancestor.children.some(c => (c.dep.split(':')[0] === 'aux' || c.dep.split(':')[0] === 'cop') && morphHas(c, 'VerbForm', 'Fin'));
+    }
+    const clauseHead = (depBase === 'cop' || depBase === 'aux') ? headTok : token;
+    let head = clauseHead;
+    while (head.dep === 'conj') head = tokens[head.head];
+    const role = finite ? (head.dep === 'ROOT' ? 'main' : 'subordinate') : 'nonfinite';
+    const explanation = chain.map(t => t.text).join(' ');
+    chains.push([chain[0].idx, chain[chain.length - 1].endIdx]);
+    if (role === 'main') mainEntries.push([clauseHead, token, chain]);
+    for (const part of chain) {
+      verbs.push(span(part.idx, part.endIdx, { role, chain: explanation }));
+    }
+  }
+
+  const cuts = readingCuts(doc, chains, 'es');
+  const groups = [];
+  let start = 0;
+  for (let i = 1; i < cuts.length; i++) {
+    const end = cuts[i];
+    if (normalized.slice(start, end).trim()) {
+      groups.push(span(start, end));
+      start = end;
+    }
+  }
+  if (groups.length && start < normalized.length) {
+    groups[groups.length - 1].end = text.length;
+    groups[groups.length - 1].text += text.slice(mapping[start]);
+  }
+
+  const core = extractCore(doc, mainEntries, span, 'es');
+  const signals = extractSignals(doc, span, 'es');
+  return {
+    groups,
+    predicates: verbs.sort((a, b) => a.start - b.start),
+    sentences: sents.map(s => span(s.startChar, s.endChar)),
+    core,
+    signals
+  };
+}
+
+function buildEnglishBlock(item) {
+  const { text, doc } = item;
+  const { tokens, sents } = doc;
+  const span = (start, end, extra = {}) => ({ start, end, text: text.slice(start, end), ...extra });
+
+  const verbs = [];
+  const chains = [];
+  const mainEntries = [];
+  const recovered = recoveredFiniteRoles(doc);
+
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if ((token.pos !== 'VERB' && token.pos !== 'AUX') || token.dep === 'aux' || token.dep === 'auxpass') continue;
+    const chain = [token, ...token.children.filter(c =>
+      c.dep === 'aux' || c.dep === 'auxpass' || c.dep === 'prt' || c.dep === 'neg'
+    )].sort((a, b) => a.i - b.i);
+
+    let finite = chain.some(t => morphHas(t, 'VerbForm', 'Fin') || t.tag === 'MD');
+    let ancestor = token;
+    while (!finite && ancestor.dep === 'conj') {
+      ancestor = tokens[ancestor.head];
+      finite = morphHas(ancestor, 'VerbForm', 'Fin') || ancestor.tag === 'MD' ||
+        ancestor.children.some(c => (c.dep === 'aux' || c.dep === 'auxpass') && (morphHas(c, 'VerbForm', 'Fin') || c.tag === 'MD'));
+    }
+    const infinitive = chain.some(t => t.tag === 'TO');
+    if (infinitive) finite = false;
+    if (token.dep === 'ROOT' && token.tag === 'VB' && !infinitive) finite = true;
+
+    let head = token;
+    while (head.dep === 'conj') head = tokens[head.head];
+    let role = finite ? (head.dep === 'ROOT' ? 'main' : 'subordinate') : 'nonfinite';
+    if (finite && head.dep === 'ccomp' && head.leftEdge === head.sentStartIdx) {
+      const ch = head.children;
+      if (ch.some(c => c.dep === 'nsubj' || c.dep === 'nsubjpass' || c.dep === 'csubj') &&
+          !ch.some(c => c.dep === 'mark')) {
+        if (head.i < head.head && tokens.slice(head.i, head.head).some(t => t.text === ';' || t.text === ':')) {
+          role = 'main';
+        }
+      }
+    }
+    if (recovered.has(token.i)) role = recovered.get(token.i);
+
+    const explanation = chain.map(t => t.text).join(' ');
+    chains.push([chain[0].idx, chain[chain.length - 1].endIdx]);
+    if (role === 'main') mainEntries.push([token, token, chain]);
+    for (const part of chain) {
+      verbs.push(span(part.idx, part.endIdx, { role, chain: explanation }));
+    }
+  }
+
+  const sentences = sents.map(s => span(s.startChar, s.endChar));
+  const boundaries = readingCuts(doc, chains, 'en');
+  const chunks = [];
+  let start = 0;
+  for (let i = 1; i < boundaries.length; i++) {
+    const end = boundaries[i];
+    if (text.slice(start, end).trim()) {
+      chunks.push(span(start, end));
+      start = end;
+    }
+  }
+  if (chunks.length && start < text.length) {
+    chunks[chunks.length - 1] = span(chunks[chunks.length - 1].start, text.length);
+  }
+
+  const core = extractCore(doc, mainEntries, span, 'en');
+  const signals = extractSignals(doc, span, 'en');
+  return {
+    groups: chunks,
+    predicates: verbs.sort((a, b) => a.start - b.start),
+    sentences,
+    core,
+    signals
+  };
+}
+
+function analyzeSpanish(model, texts) {
+  const items = prepareAndParseBatch(model, texts);
+  const results = new Array(items.length);
+  for (let i = 0; i < items.length; i++) results[i] = buildSpanishBlock(items[i]);
   return { version: VERSIONS.es, language: 'es', blocks: results };
 }
 
 function analyzeEnglish(model, texts) {
-  const results = [];
-  for (let tIdx = 0; tIdx < texts.length; tIdx++) {
-    const text = texts[tIdx];
-    const normalized = text.replace(/\u00a0|\u202f/g, ' ');
-    const doc = parseDoc(model, normalized);
-    const { tokens, sents } = doc;
-
-    const span = (start, end, extra = {}) => ({ start, end, text: text.slice(start, end), ...extra });
-
-    const verbs = [];
-    const chains = [];
-    const mainEntries = [];
-    const recovered = recoveredFiniteRoles(doc);
-
-    for (let i = 0; i < tokens.length; i++) {
-      const token = tokens[i];
-      if ((token.pos !== 'VERB' && token.pos !== 'AUX') || token.dep === 'aux' || token.dep === 'auxpass') continue;
-      const chain = [token, ...token.children.filter(c =>
-        c.dep === 'aux' || c.dep === 'auxpass' || c.dep === 'prt' || c.dep === 'neg'
-      )].sort((a, b) => a.i - b.i);
-
-      let finite = chain.some(t => morphHas(t, 'VerbForm', 'Fin') || t.tag === 'MD');
-      let ancestor = token;
-      while (!finite && ancestor.dep === 'conj') {
-        ancestor = tokens[ancestor.head];
-        finite = morphHas(ancestor, 'VerbForm', 'Fin') || ancestor.tag === 'MD' ||
-          ancestor.children.some(c => (c.dep === 'aux' || c.dep === 'auxpass') && (morphHas(c, 'VerbForm', 'Fin') || c.tag === 'MD'));
-      }
-      const infinitive = chain.some(t => t.tag === 'TO');
-      if (infinitive) finite = false;
-      if (token.dep === 'ROOT' && token.tag === 'VB' && !infinitive) finite = true;
-
-      let head = token;
-      while (head.dep === 'conj') head = tokens[head.head];
-      let role = finite ? (head.dep === 'ROOT' ? 'main' : 'subordinate') : 'nonfinite';
-      if (finite && head.dep === 'ccomp' && head.leftEdge === head.sentStartIdx) {
-        const ch = head.children;
-        if (ch.some(c => c.dep === 'nsubj' || c.dep === 'nsubjpass' || c.dep === 'csubj') &&
-            !ch.some(c => c.dep === 'mark')) {
-          if (head.i < head.head && tokens.slice(head.i, head.head).some(t => t.text === ';' || t.text === ':')) {
-            role = 'main';
-          }
-        }
-      }
-      if (recovered.has(token.i)) role = recovered.get(token.i);
-
-      const explanation = chain.map(t => t.text).join(' ');
-      chains.push([chain[0].idx, chain[chain.length - 1].endIdx]);
-      if (role === 'main') mainEntries.push([token, token, chain]);
-      for (const part of chain) {
-        verbs.push(span(part.idx, part.endIdx, { role, chain: explanation }));
-      }
-    }
-
-    const sentences = sents.map(s => span(s.startChar, s.endChar));
-    const boundaries = readingCuts(doc, chains, 'en');
-    const chunks = [];
-    let start = 0;
-    for (let i = 1; i < boundaries.length; i++) {
-      const end = boundaries[i];
-      if (text.slice(start, end).trim()) {
-        chunks.push(span(start, end));
-        start = end;
-      }
-    }
-    if (chunks.length && start < text.length) {
-      chunks[chunks.length - 1] = span(chunks[chunks.length - 1].start, text.length);
-    }
-
-    const core = extractCore(doc, mainEntries, span, 'en');
-    const signals = extractSignals(doc, span, 'en');
-    results.push({
-      groups: chunks,
-      predicates: verbs.sort((a, b) => a.start - b.start),
-      sentences,
-      core,
-      signals
-    });
-  }
+  const items = prepareAndParseBatch(model, texts);
+  const results = new Array(items.length);
+  for (let i = 0; i < items.length; i++) results[i] = buildEnglishBlock(items[i]);
   return { version: VERSIONS.en, language: 'en', blocks: results };
 }
 
@@ -2448,6 +4020,75 @@ function analyze(model, texts) {
   return model.language === 'es' ? analyzeSpanish(model, texts) : analyzeEnglish(model, texts);
 }
 
+/* -------------------------------------------------------------------------- */
+/* Compact Zero-Copy Worker IPC Codec (Int32Array Transferable + Chain Table) */
+/* -------------------------------------------------------------------------- */
+
+const ROLE_TO_ID = { main: 0, subordinate: 1, nonfinite: 2 };
+const CORE_TO_ID = { subject: 0, predicate: 1, complement: 2 };
+const SIG_TO_ID = { contrast: 0, cause: 1, condition: 2, time: 3, relative: 4, addition: 5 };
+const ID_TO_ROLE = ['main', 'subordinate', 'nonfinite'];
+const ID_TO_CORE = ['subject', 'predicate', 'complement'];
+const ID_TO_SIG = ['contrast', 'cause', 'condition', 'time', 'relative', 'addition'];
+
+function encodeBlocksCompact(blocks) {
+  let totalInts = 0;
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
+    totalInts += 5 + b.groups.length * 2 + b.predicates.length * 4 + b.sentences.length * 2 + b.core.length * 3 + b.signals.length * 3;
+  }
+  const buf = new Int32Array(totalInts);
+  const chainStrings = [];
+  let p = 0;
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
+    buf[p++] = b.groups.length;
+    buf[p++] = b.predicates.length;
+    buf[p++] = b.sentences.length;
+    buf[p++] = b.core.length;
+    buf[p++] = b.signals.length;
+    for (let k = 0; k < b.groups.length; k++) { buf[p++] = b.groups[k].start; buf[p++] = b.groups[k].end; }
+    for (let k = 0; k < b.predicates.length; k++) {
+      const v = b.predicates[k];
+      const ci = chainStrings.length;
+      chainStrings.push(v.chain);
+      buf[p++] = v.start; buf[p++] = v.end; buf[p++] = ROLE_TO_ID[v.role]; buf[p++] = ci;
+    }
+    for (let k = 0; k < b.sentences.length; k++) { buf[p++] = b.sentences[k].start; buf[p++] = b.sentences[k].end; }
+    for (let k = 0; k < b.core.length; k++) { const c = b.core[k]; buf[p++] = c.start; buf[p++] = c.end; buf[p++] = CORE_TO_ID[c.role]; }
+    for (let k = 0; k < b.signals.length; k++) { const s = b.signals[k]; buf[p++] = s.start; buf[p++] = s.end; buf[p++] = SIG_TO_ID[s.kind]; }
+  }
+  return { buf, chainStrings };
+}
+
+function decodeCompactBlocks(texts, buf, chainStrings) {
+  const out = new Array(texts.length);
+  let p = 0;
+  for (let i = 0; i < texts.length; i++) {
+    const text = texts[i];
+    const nG = buf[p++], nV = buf[p++], nS = buf[p++], nC = buf[p++], nSg = buf[p++];
+    const groups = new Array(nG);
+    for (let k = 0; k < nG; k++) { const a = buf[p++], b = buf[p++]; groups[k] = { start: a, end: b, text: text.slice(a, b) }; }
+    const predicates = new Array(nV);
+    for (let k = 0; k < nV; k++) {
+      const a = buf[p++], b = buf[p++], r = buf[p++], ci = buf[p++];
+      predicates[k] = { start: a, end: b, text: text.slice(a, b), role: ID_TO_ROLE[r], chain: chainStrings[ci] };
+    }
+    const sentences = new Array(nS);
+    for (let k = 0; k < nS; k++) { const a = buf[p++], b = buf[p++]; sentences[k] = { start: a, end: b, text: text.slice(a, b) }; }
+    const core = new Array(nC);
+    for (let k = 0; k < nC; k++) { const a = buf[p++], b = buf[p++], r = buf[p++]; core[k] = { start: a, end: b, text: text.slice(a, b), role: ID_TO_CORE[r] }; }
+    const signals = new Array(nSg);
+    for (let k = 0; k < nSg; k++) { const a = buf[p++], b = buf[p++], r = buf[p++]; signals[k] = { start: a, end: b, text: text.slice(a, b), kind: ID_TO_SIG[r] }; }
+    out[i] = { groups, predicates, sentences, core, signals };
+  }
+  return out;
+}
+
+function analyzeCompact(model, texts) {
+  return encodeBlocksCompact(analyze(model, texts).blocks);
+}
+
 const yieldTick = () => new Promise(resolve => (typeof setImmediate === 'function' ? setImmediate(resolve) : setTimeout(resolve, 0)));
 
 async function analyzeAsync(model, texts, options = {}) {
@@ -2455,7 +4096,7 @@ async function analyzeAsync(model, texts, options = {}) {
     throw new Error('Unsupported or unloaded spacy-lite model');
   }
   if (!Array.isArray(texts)) throw new Error('texts must be an array of strings');
-  const { signal, onProgress, chunkSize = 4 } = options;
+  const { signal, onProgress, chunkSize = 12 } = options;
   const blocks = [];
   const fn = model.language === 'es' ? analyzeSpanish : analyzeEnglish;
   for (let i = 0; i < texts.length; i += chunkSize) {
@@ -2471,12 +4112,21 @@ async function analyzeAsync(model, texts, options = {}) {
 
 module.exports = {
   VERSIONS,
+  detectBackend,
+  buildWasmKernels,
+  packModelFromRawBytes,
+  serializePackedModel,
+  deserializePackedModel,
+  createRuntimeFromPacked,
   loadModelFromRawBytes,
   loadModelFromGzipBytes,
   loadModelFromFile,
   parseDoc,
   analyze,
   analyzeAsync,
+  analyzeCompact,
+  encodeBlocksCompact,
+  decodeCompactBlocks,
   _internals: {
     murmurHash64A,
     hashString64,
@@ -2484,6 +4134,11 @@ module.exports = {
     murmurHash3_x86_128_uint64,
     wordShape,
     tokenize,
-    spanishInput
+    spanishInput,
+    probeSimd128,
+    probeRelaxedFma,
+    packW8,
+    packMaxout3W8,
+    gunzipBytes
   }
 };

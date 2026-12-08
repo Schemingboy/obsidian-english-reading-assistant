@@ -454,6 +454,7 @@
   padding: 8px 20px;
   border-bottom: 1px solid var(--era-line);
   background: var(--era-paper);
+  contain: layout style;
 }
 
 .era-search-box {
@@ -538,6 +539,15 @@
   overflow-wrap: break-word;
 }
 
+.era-content > p,
+.era-content > ul,
+.era-content > ol,
+.era-content > blockquote,
+.era-content > table {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 96px;
+}
+
 .era-content > :first-child { margin-top: 0; }
 .era-article p { margin: 0 0 1.3em; }
 .era-article h1 {
@@ -604,7 +614,6 @@
 /* LENS 2: SPINE (句骨 — Figure-ground separation: Who did what + Signals + Modifiers recede) */
 .era-colors[data-lens="spine"] .era-mark {
   color: var(--era-modifier);
-  transition: color 140ms ease;
 }
 .era-colors[data-lens="spine"] .era-mark[data-core="subject"] {
   color: var(--text-normal);

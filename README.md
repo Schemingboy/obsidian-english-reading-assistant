@@ -2,7 +2,7 @@
 
 为任意英语或西班牙语 Markdown 打开沉浸式精读视图：**原文 / 意群 / 句骨**三透镜切换、原地**拆句**、一步**标词**双链、**摘录**手札、**问题**追踪与一键**带给 AI**。分析全程离线，不修改原文；只有主动标词才写入双链，手札保存为独立 Markdown。
 
-当前版本 **1.1.0**（免 Python 纯 JS 离线句法引擎，Windows 验证通过；核心插件仅 3 文件约 235 KB，按需下载约 3.0 MB／语种离线包）。
+当前版本 **1.2.0**（免 Python 内联 WASM SIMD128/FMA + 多核 Web Worker 离线句法引擎，Windows 验证通过；核心插件仅 3 文件约 353 KB，按需下载约 3.0 MB／语种离线包，95 KB 长章节离线分析提速超 **100×**）。
 
 ## 核心体验
 
@@ -14,7 +14,7 @@
 顶栏居中仅保留一个分段控制器，按当下阅读状态一键切换：
 
 - **原文**：纯净书版排版，无任何标色干扰，检验裸读心流。
-- **意群**：交替青绿／暖沙底色与 `0.10em` 呼吸间隙组织意象，搭配主干谓语实线与从句谓语双线；非谓语可在右侧选项中按需开启。
+- **意群**：交替青绿／暖沙底色与 `0.10em` 呼吸间隙组织意象（色块自动收边至文字内容，首尾空格与逗号／句号／引号／破折号／括号等标点不铺底色），搭配主干谓语实线与从句谓语双线；非谓语可在右侧选项中按需开启。
 - **句骨**：图形—背景分层直击「谁干了什么」。主干（**主语**、**谓语**、**宾／表**）保持全对比度与清晰锚定，从句与逻辑**路标**（`Although` / `because` / `that` / `cuando` / `aunque` / `sin embargo` 等）以柔和暖陶色标出结构转折，其余修饰柔和退后（仍满足 WCAG AA ≥ 4.5:1）。
 
 ### 原地拆句
@@ -59,12 +59,12 @@
 | 句骨修饰层对比度 | 5.31:1 | 5.61:1 |
 | 句骨路标对比度 | 7.06:1 | 9.03:1 |
 
-## 零 Python 架构与安装（1.1.0）
+## 零 Python 高性能离线架构与安装（1.2.0）
 
-1.1.0 内置纯 JS 轻量 spaCy v3.8 推理引擎（`spacy-lite`，零 npm 依赖），**不再需要安装 Python 或 300 MB 运行时**。普通用户仅需安装一套约 **235 KB** 的 3 文件插件（`main.js`、`styles.css`、`manifest.json`）：
+1.2.0 内置零依赖轻量 spaCy v3.8 推理引擎（`spacy-lite`：内联 WASM SIMD128／Relaxed-FMA 算子 + 4 核 Web Worker 池 + `SharedArrayBuffer` 权重共享 + `.erac` 预打包缓存），**不再需要安装 Python 或 300 MB 运行时**。普通用户仅需安装一套约 **353 KB** 的 3 文件插件（`main.js`、`styles.css`、`manifest.json`）：
 
-- **默认 · 本地离线引擎**：首次切到「意群」或「句骨」时，阅读栏顶部出现单行提示，按需下载对应语种的 FP16 紧凑分析包（英语 `en-spacy-sm-3.8.0.era.gz` **2.95 MB**，西语 `es-spacy-sm-3.8.0.era.gz` **2.98 MB**，SHA-256 校验）；下载包存放在**库外本机缓存目录**（Windows `%LOCALAPPDATA%\obsidian-jingdu\models` / macOS `~/Library/Caches/obsidian-jingdu/models`），绝不污染 Obsidian Sync 或 Syncthing。之后完全离线运行，载入约 40 ms，分析精度与 Python spaCy `en_core_web_sm`（r7）／`es_core_news_sm`（r3）100% 决策一致。网络受限时支持在设置或提示栏直接**导入本地包**或配置镜像地址。
-- **可选增强 · 云端接口**：在 Obsidian 设置 → 精读 中可切换为兼容 OpenAI Chat Completions 协议的高精度云端接口（无需下载任何语言包）；结果经确定性 UTF-16 对齐校验并按文章哈希永久缓存，API 密钥仅存本机缓存目录，不写入库内 `data.json`。
+- **默认 · 本地离线引擎**：首次切到「意群」或「句骨」时，阅读栏顶部出现单行提示，按需下载对应语种的 FP16 紧凑分析包（英语 `en-spacy-sm-3.8.0.era.gz` **2.95 MB**，西语 `es-spacy-sm-3.8.0.era.gz` **2.98 MB**，SHA-256 校验）；下载包与自动生成的 `.erac` 预打包缓存存放在**库外本机缓存目录**（Windows `%LOCALAPPDATA%\obsidian-jingdu\models` / macOS `~/Library/Caches/obsidian-jingdu/models`），绝不污染 Obsidian Sync 或 Syncthing。热载入仅 ~22 ms，首屏视口分析 ~5 ms，95 KB 整章分析 ~260–305 ms（较 1.1.0 提速 **100×+**），且与 Python spaCy `en_core_web_sm`（r7）／`es_core_news_sm`（r3）保持 **100% JSON 字节级一致**。完整实测数据与架构说明见 [性能优化说明](docs/performance-optimization.md)。网络受限时支持在设置或提示栏直接**导入本地包**或配置镜像地址。
+- **可选增强 · 云端接口**：在 Obsidian 设置 → 精读 中可切换为兼容 OpenAI Chat Completions 协议的高精度云端接口（无需下载任何语言包，支持 4 并发合批）；结果经确定性 UTF-16 对齐校验并按段落内容寻址持久化缓存，API 密钥仅存本机缓存目录，不写入库内 `data.json`。
 - **旧版兼容 · 本地 Python**：仍可在设置中切回原有 `analyzer.py` + `.runtime` 本地 Python 路径。
 
 ### 开发者本地同步与导出语言包
@@ -100,7 +100,7 @@ python scripts/check-sync.py
 python -m py_compile plugin/analyzer.py scripts/sync.py scripts/export-spacy-lite.py
 ```
 
-更多实现细节见 [开发说明](docs/development.md) 与 [更新记录](CHANGELOG.md)。
+更多实现细节见 [开发说明](docs/development.md)、[性能优化说明](docs/performance-optimization.md) 与 [更新记录](CHANGELOG.md)。
 
 ## 已知边界
 

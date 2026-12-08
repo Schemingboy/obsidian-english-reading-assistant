@@ -5,7 +5,7 @@ const sandbox = { module: { exports: {} }, process, Buffer, require: name => nam
   registerHoverLinkSource(id, options) { this.hoverSource = { id, options }; }
 }, FileView: class {}, PluginSettingTab: class {} } : name === 'module' ? { createRequire: () => require } : require(name) };
 vm.runInNewContext(fs.readFileSync(__dirname + '/main.js', 'utf8'), sandbox);
-const { valid, locate, hash, vocabTarget, linkCandidates, applyLinkPatch, detectLanguage, buildAiBundle, alignCloudBlock, PACKS, CLOUD_VERSIONS, analysisVersion, spacyLite } = sandbox.module.exports.checks;
+const { valid, validBlock, packBlockCompact, unpackBlockCompact, trimGroupSpan, decorate, SpacyWorkerPool, locate, hash, vocabTarget, linkCandidates, applyLinkPatch, detectLanguage, buildAiBundle, alignCloudBlock, PACKS, CLOUD_VERSIONS, analysisVersion, spacyLite } = sandbox.module.exports.checks;
 const { noteEntries, updatedEntry, replaceEntry } = sandbox.module.exports.checks;
 assert(spacyLite && typeof spacyLite.analyzeAsync === 'function', 'embedded spacyLite engine must be present');
 assert.match(PACKS.en.sha256, /^[0-9a-f]{64}$/);
@@ -32,6 +32,78 @@ const wbBlock = alignCloudBlock(wbSrc, {
 });
 assert.equal(wbBlock.predicates[0].start, wbSrc.indexOf(' is ') + 1);
 assert(valid({ version: CLOUD_VERSIONS.en, language: 'en', blocks: [wbBlock] }, [wbSrc], 'en', CLOUD_VERSIONS.en));
+
+// Phrasing color-block edge trimming: exclude leading/trailing whitespace & punctuation while preserving abbreviations, currency/percent, and matched inner delimiters.
+const trimText = (text, start = 0) => {
+  const t = trimGroupSpan({ start, end: start + text.length, text });
+  return { text: text.slice(t.start - start, t.end - start), boundaryOffset: t.boundary >= 0 ? t.boundary - start : -1 };
+};
+assert.deepEqual(trimText('Although the rain delayed the train, '), { text: 'Although the rain delayed the train', boundaryOffset: 0 });
+assert.deepEqual(trimText('she arrived on time.'), { text: 'she arrived on time', boundaryOffset: 0 });
+assert.deepEqual(trimText('“From our childhood we have been led ', 12), { text: 'From our childhood we have been led', boundaryOffset: 0 });
+assert.deepEqual(trimText('as the cradle of the human race.”'), { text: 'as the cradle of the human race', boundaryOffset: 0 });
+assert.deepEqual(trimText('The empire expanded rapidly — '), { text: 'The empire expanded rapidly', boundaryOffset: 0 });
+assert.deepEqual(trimText('" he wrote, '), { text: 'he wrote', boundaryOffset: 2 });
+assert.deepEqual(trimText('By 100,000 B.C., '), { text: 'By 100,000 B.C.', boundaryOffset: 0 });
+assert.deepEqual(trimText('(around 3000 B.C.), '), { text: 'around 3000 B.C.', boundaryOffset: 0 });
+assert.deepEqual(trimText('(2) a distinct religious structure; '), { text: '(2) a distinct religious structure', boundaryOffset: 0 });
+assert.deepEqual(trimText('Homo sapiens (“wise human being”). '), { text: 'Homo sapiens (“wise human being”)', boundaryOffset: 0 });
+assert.deepEqual(trimText('$500 million, or 50%.'), { text: '$500 million, or 50%', boundaryOffset: 0 });
+assert.deepEqual(trimText('¿Por qué llegó tarde?'), { text: 'Por qué llegó tarde', boundaryOffset: 0 });
+assert.deepEqual(trimText(' — '), { text: '', boundaryOffset: -1 });
+
+// Verify decorate() keeps spaces as raw text, leaves edge punctuation uncolored (without data-group) while preserving .era-mark + data-sentence for Spine/Inspector.
+(() => {
+  const mkNode = (type, dataOrTag) => {
+    const node = type === 3 ? { nodeType: 3, data: dataOrTag, length: dataOrTag.length, parentElement: null }
+      : { nodeType: 1, tagName: dataOrTag.toUpperCase(), className: '', dataset: {}, childNodes: [], textContent: '', matches: () => false, closest: () => null,
+          append(...items) { for (const it of items) { if (it.nodeType === 11) this.append(...it.childNodes); else { it.parentElement = this; this.childNodes.push(it); } } } };
+    node.replaceWith = function (frag) {
+      const idx = this.parentElement.childNodes.indexOf(this);
+      const added = frag.nodeType === 11 ? frag.childNodes : [frag];
+      for (const a of added) a.parentElement = this.parentElement;
+      this.parentElement.childNodes.splice(idx, 1, ...added);
+    };
+    return node;
+  };
+  const ownerDocument = {
+    createDocumentFragment: () => { const f = { nodeType: 11, childNodes: [], append(x) { this.childNodes.push(x); } }; return f; },
+    createTextNode: s => mkNode(3, s),
+    createElement: tag => mkNode(1, tag),
+    createTreeWalker(root) {
+      const flat = [];
+      const walk = n => { for (const c of n.childNodes || []) { if (c.nodeType === 3) flat.push(c); else walk(c); } };
+      walk(root);
+      let i = 0;
+      return { nextNode: () => (i < flat.length ? flat[i++] : null) };
+    }
+  };
+  const sample = 'As he said, “From our childhood.”';
+  const pEl = mkNode(1, 'p');
+  pEl.ownerDocument = ownerDocument;
+  pEl.append(ownerDocument.createTextNode(sample));
+  const block = {
+    groups: [
+      { start: 0, end: 12, text: 'As he said, ' },
+      { start: 12, end: sample.length, text: '“From our childhood.”' }
+    ],
+    predicates: [], core: [], signals: [],
+    sentences: [{ start: 0, end: sample.length, text: sample }]
+  };
+  decorate(pEl, block, 0);
+  const fullText = pEl.childNodes.map(n => n.nodeType === 3 ? n.data : n.textContent).join('');
+  assert.equal(fullText, sample);
+  const g0 = pEl.childNodes.filter(n => n.nodeType === 1 && n.dataset.group === '0').map(n => n.textContent).join('');
+  const g1 = pEl.childNodes.filter(n => n.nodeType === 1 && n.dataset.group === '1').map(n => n.textContent).join('');
+  assert.equal(g0, 'As he said');
+  assert.equal(g1, 'From our childhood');
+  const commaNode = pEl.childNodes.find(n => n.nodeType === 3 && n.data === ', ');
+  assert(commaNode, 'trailing comma + space must stay an uncolored raw text node (zero extra spans)');
+  const openQuote = pEl.childNodes.find(n => n.nodeType === 1 && n.textContent === '“');
+  assert(openQuote && openQuote.dataset.group === undefined && openQuote.dataset.groupStart === 'true', 'opening quote must stay uncolored and hold groupStart');
+  const endPunct = pEl.childNodes.find(n => n.nodeType === 3 && n.data === '.”');
+  assert(endPunct, 'closing punctuation must stay an uncolored raw text node');
+})();
 assert.equal(locate('same same', 'same'), -1);
 assert.equal(locate('one same two same end', 'same', 'two ', ' end'), 13);
 assert.equal(locate('changed', 'old'), -1);
@@ -142,7 +214,14 @@ console.log('PASS: safe vocabulary target, frontmatter/link exclusions, exact oc
     catch (e) { cloudErr = e; }
     assert.equal(cloudErr?.code, 'CLOUD_UNCONFIGURED');
 
-    // If local exported packs exist in repo .local/models, test full import + zero-Python inference!
+    // Compact per-block cache serialization roundtrip & corruption guard
+    const packedCloud = packBlockCompact(cloudBlock);
+    const unpackedCloud = unpackBlockCompact(packedCloud, cloudSrc);
+    assert(validBlock(unpackedCloud, cloudSrc));
+    assert.deepEqual(unpackedCloud, cloudBlock);
+    assert.equal(unpackBlockCompact(['bad'], cloudSrc), null);
+
+    // If local exported packs exist in repo .local/models, test full import + zero-Python inference + .erac + multi-backend parity + worker pool!
     const enPack = pathMod.join(__dirname, '..', '.local', 'models', 'en-spacy-sm-3.8.0.era.gz');
     if (fs.existsSync(enPack)) {
       const enBytes = new Uint8Array(fs.readFileSync(enPack));
@@ -150,12 +229,34 @@ console.log('PASS: safe vocabulary target, frontmatter/link exclusions, exact oc
       await plugin.importPackBuffer('en', enBytes);
       assert(plugin.packStatus('en').installed);
       plugin.data.engineConfig = { engine: 'local' };
-      const out = await plugin.runAnalyzer(['A plan that looks simple may fail when the conditions change.'], () => {}, 'en');
-      assert(valid(out, ['A plan that looks simple may fail when the conditions change.'], 'en'));
+      const sampleSent = 'A plan that looks simple may fail when the conditions change.';
+      const out = await plugin.runAnalyzer([sampleSent], () => {}, 'en');
+      assert(valid(out, [sampleSent], 'en'));
       assert.deepEqual(out.blocks[0].core.map(c => [c.role, c.text]), [['subject', 'A plan'], ['predicate', 'may fail']]);
-      console.log('PASS: zero-Python local JS engine, pack import validation, and missing-pack/cloud guards verified.');
+
+      // Verify .erac cache auto-creation + corrupt .erac silent recovery
+      const eracFile = plugin.eracPath('en');
+      for (let i = 0; i < 40 && !fs.existsSync(eracFile); i++) await new Promise(r => setTimeout(r, 15));
+      assert(fs.existsSync(eracFile), '.erac pre-packed cache should be written');
+      plugin.loadedModels.clear();
+      const fromErac = await plugin.getLoadedModel('en');
+      assert.equal(JSON.stringify(spacyLite.analyze(fromErac, [sampleSent]).blocks), JSON.stringify(out.blocks));
+      fs.writeFileSync(eracFile, Buffer.from('ERACcorrupt'));
+      plugin.loadedModels.clear();
+      const recovered = await plugin.getLoadedModel('en');
+      assert.equal(JSON.stringify(spacyLite.analyze(recovered, [sampleSent]).blocks), JSON.stringify(out.blocks));
+
+      // Verify Tier 3 pure-JS fallback == active WASM backend & worker pool teardown
+      const jsModel = await spacyLite.loadModelFromGzipBytes(enBytes, { backend: 'js' });
+      assert.equal(JSON.stringify(spacyLite.analyze(jsModel, [sampleSent]).blocks), JSON.stringify(out.blocks));
+      const multiTexts = Array.from({ length: 6 }, () => sampleSent);
+      const multiOut = await plugin.runAnalyzer(multiTexts, () => {}, 'en');
+      assert.equal(multiOut.blocks.length, 6);
+      assert.equal(JSON.stringify(multiOut.blocks[0]), JSON.stringify(out.blocks[0]));
+      plugin.disposeAllWorkers();
+      console.log('PASS: zero-Python WASM/JS engine, .erac cache recovery, worker pool, compact cache, pack validation, and guards verified.');
     } else {
-      console.log('PASS: missing-pack and cloud-unconfigured guards verified (no .local/models packs in checkout).');
+      console.log('PASS: missing-pack, compact cache, and cloud-unconfigured guards verified (no .local/models packs in checkout).');
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

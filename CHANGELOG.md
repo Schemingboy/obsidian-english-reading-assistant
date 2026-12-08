@@ -1,5 +1,13 @@
 # 更新记录
 
+## 1.2.0 — 2026-12-08（百倍性能架构升级与意群色块收边修复）
+
+- **内联 WASM SIMD128 / Relaxed-FMA 推理核心（`plugin/spacy-lite.js`）**：内置零依赖 ~7 KB WASM 字节码生成器与 3 级自动探测回退（`fma` → `simd` → 纯 JS Packed），覆盖 4×8 L2 分块 GEMM、零拷贝滑窗 `MaxoutWindowEncoder`、SIMD LayerNorm、整段单次调用 `ArcEager` 解析与原生 `i64` MurmurHash；配合因式分解 `t2v.init`、ASCII 快路径分词与分段 `O(1)` 索引 `AttributeRuler`，单核提速 **55×**，Ch01–Ch05 共 812 真实段落及西语语料与 1.1.0 保持 **100.000% JSON 字节级一致**。
+- **双模多核 Worker 池与 `.erac` 预打包缓存**：通过 `__spacyLiteFactory` 零冗余内联构建 `SpacyWorkerPool`（Obsidian Electron 自动使用 Blink Web Worker + `Blob URL`，Node 环境使用 `worker_threads`），配合 `SharedArrayBuffer` 零拷贝共享权重、LPT 负载均衡与 Transferable `Int32Array` 回传，95 KB 长章稳态分析从 `31,558 ms` 降至 **`258–305 ms`**（**103×–122×**），4 线程常驻 RSS 增量仅 60.5–65.0 MB；自动生成库外 `.erac` 预打包缓存将热载入缩至 **~22 ms**（损坏静默自愈）。
+- **视口优先流式分析、惰性装饰与紧凑块缓存**：引入两阶段流式分析（首屏视口块 ~5 ms 率先着彩，剩余段落后台 4 核并行）与 `IntersectionObserver`（800px 预渲染）+ `content-visibility: auto` 隔离；改为 `b2-*.json` 按段落内容寻址紧凑缓存（Ch01 缓存 `635 KB → 102 KB`，单段修改仅重算 1/180 段）。
+- **交互热路径全面 60fps 化**：缓存扁平文本索引与块级拆句定位、`findText` 预建高亮样式并消除写后读重排（`0.7–1.4 ms`）、`sourcePosition` 标词启用单节离屏探针（~1.4 ms，重复段落自动安全回退）、镜头切换 `< 7 ms`、滚动 `rAF` 节流、云端引擎升级为 4 并发字符预算合批。完整架构与实测数据见 [性能优化说明](docs/performance-optimization.md)。
+- **意群色块边界收边修复（`trimGroupSpan` + `decorate`）**：意群色块不再包裹首尾空白与边界标点符号（`,`、`.`、`;`、`:`、`?`、`!`、`—`、`“`、`”`、`(`、`)`、`¿`、`¡`、`«`、`»` 等），同时保留内部配对括号／引号、纪年缩写（`B.C.` / `A.D.`）与货币百分号（`$500`、`50%`），且边界标点保持为轻量纯文本节点、零额外 `<span>` 开销。
+
 ## 1.1.0 — 2026-12-08（免 Python 纯 JS 离线引擎、句骨系统升级与可选云端增强）
 
 - **免 Python 纯 JS 句法推理引擎（`spacy-lite`）**：零依赖实现 spaCy v3.8 完整推理管线（Tokenizer + MurmurHash64A + MurmurHash3 + 6×HashEmbed + MaxoutWindowEncoder + Tagger/Morphologizer + ArcEager + Deprojectivize + AttributeRuler + r7/r3 阅读规则），经 `scripts/bundle-spacy-lite.js` 内联进 `plugin/main.js`，社区插件分发仅需 3 文件约 235 KB。

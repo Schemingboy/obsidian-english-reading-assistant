@@ -19,7 +19,7 @@ const END = '// === END SPACY-LITE ===';
 
 function buildBlock(source) {
   const cleaned = source.replace(/^'use strict';\r?\n+/, '').trimEnd();
-  return `${BEGIN}\nconst spacyLite = (function () {\n  const module = { exports: {} };\n${cleaned}\n  return module.exports;\n})();\n${END}`;
+  return `${BEGIN}\nconst __spacyLiteFactory = function () {\n  const module = { exports: {} };\n${cleaned}\n  return module.exports;\n};\nconst spacyLite = __spacyLiteFactory();\n${END}`;
 }
 
 function main() {

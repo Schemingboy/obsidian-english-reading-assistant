@@ -1,7 +1,7 @@
 {
   "id": "english-reading-assistant",
   "name": "精读",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "minAppVersion": "1.8.0",
   "description": "英／西语沉浸精读：免 Python 离线句法分析，意群、句骨、拆句、双链标词、手札与问题。",
   "author": "Gragon",
