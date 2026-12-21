@@ -22,7 +22,7 @@
 | 语言包管理、Worker 池、云端对齐器、三透镜、意群收边、拆句托盘、带给 AI | [main.js](../plugin/main.js) 的 `SpacyWorkerPool`、`packBlockCompact`、`trimGroupSpan`、`decorate`、`alignCloudBlock`、`downloadPack`、`importPackBuffer`、`ReadingSettingTab`、`detectLanguage`、`setLens`、`inspectSentenceId` | [check.js](../plugin/check.js)、[check-language.js](../plugin/check-language.js) |
 | 选词、浮动栏、括号标词、撤销 | [main.js](../plugin/main.js) 的 `showSelectionPopover`、`readerKey`、`selectedWord`、`sourcePosition`、`linkSelection`、`undoLink` | [check.js](../plugin/check.js)、[check-language.js](../plugin/check-language.js) |
 | 多段摘录、草稿、保存及原地编辑 | [main.js](../plugin/main.js) 的 `capture`、`saveNote`、`editSaved`、`noteEntries`、`updateNote` | [check.js](../plugin/check.js)、[check-language.js](../plugin/check-language.js) |
-| 配色与对比度、统一纸面边栏 | [styles.css](../plugin/styles.css)、[配色设计](color-design.md) | [check-colors.py](../plugin/check-colors.py)、`impeccable detect`、`scan-copy.py` |
+| 配色与对比度、统一纸面边栏 | [styles.css](../plugin/styles.css)、[配色设计](color-design.md) | [check-colors.py](../plugin/check-colors.py) |
 | 源码同步与冲突保护 | [sync.py](../scripts/sync.py) | [check-sync.py](../scripts/check-sync.py) |
 
 ## 分析器协议（EN r7 / ES r3）

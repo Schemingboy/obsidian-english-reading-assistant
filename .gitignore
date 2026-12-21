@@ -1,6 +1,13 @@
 .local/
+CLAUDE.local.md
+AGENTS.local.md
+*.local.md
 .runtime/
+.runtime-freeze-*.txt
 sync.local.json
+sync.local.json.*
+*.bak
+*.bak-*
 runtime.json
 focus-questions.json
 data.json

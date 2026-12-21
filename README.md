@@ -2,7 +2,7 @@
 
 在 Obsidian 里直接精读英／西语长文——本地秒拆长难句，读完不改动原文。
 
-`桌面端插件` · `零 Python 完全离线` · `英语 / 西语` · `v1.2.0`
+`桌面端插件` · `零 Python 完全离线` · `英语 / 西语`
 
 ![日间句骨与拆句](docs/reading-light.png)
 ![夜间意群与问题](docs/reading-dark.png)
@@ -62,3 +62,5 @@
 - [配色与对比度设计](docs/color-design.md) — 日／夜间 WCAG AA 配色依据
 - [开发与测试指南](docs/development.md) — 目录结构、分析器协议、同步与回归校验
 - [更新记录](CHANGELOG.md) — 完整版本迭代历史
+
+采用 [MIT 许可证](LICENSE)。
