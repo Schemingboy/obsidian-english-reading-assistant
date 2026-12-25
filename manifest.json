@@ -1,0 +1,10 @@
+{
+  "id": "english-reading-assistant",
+  "name": "English Reading Assistant",
+  "version": "1.2.1",
+  "minAppVersion": "1.8.0",
+  "description": "Read English and Spanish articles closely with offline sentence analysis: sense groups, sentence skeletons, in-place sentence breakdowns, word links and reading notes.",
+  "author": "Gragon",
+  "authorUrl": "https://github.com/Schemingboy",
+  "isDesktopOnly": true
+}

@@ -1,66 +1,76 @@
-# 精读 · Obsidian
+# English Reading Assistant
 
-在 Obsidian 里直接精读英／西语长文——本地秒拆长难句，读完不改动原文。
+**English** · [简体中文](README.zh-CN.md)
 
-`桌面端插件` · `零 Python 完全离线` · `英语 / 西语`
+Read long English and Spanish articles closely inside your vault. Long sentences are broken down on your own machine in milliseconds, and your notes are never rewritten unless you choose to link a word.
 
-![日间句骨与拆句](docs/reading-light.png)
-![夜间意群与问题](docs/reading-dark.png)
+`Desktop only` · `Offline, no Python needed` · `English / Spanish`
 
-## 它能帮你做什么
+![Light theme: sentence skeleton and breakdown](docs/reading-light.png)
+![Dark theme: sense groups and reading questions](docs/reading-dark.png)
 
-### 三种视角，随阅读状态切换
+> The interface is currently in Simplified Chinese (the view is labelled 精读, "close reading"). The analysis itself works on English and Spanish text.
 
-顶栏一键切换，不打断心流：
+## What it does
 
-- **原文**：干净的书版排版，无任何标色干扰。
-- **意群**：用冷暖淡色块把长句切成自然停顿的语块，标出主干与从句谓语（色块紧贴文字本身，不涂空格与标点）；非谓语按需开启。
-- **句骨**：柔和压暗修饰成分，只把「谁干了什么」（主语、谓语、宾／表）和转折／因果／从句路标拎到前面，长难句一眼见主干。
+### Three lenses, switched from the top bar
 
-### 卡壳的长句，原地拆开
+- **Original**: clean book-style typesetting with no colour marks.
+- **Sense groups**: soft warm and cool tints split long sentences into natural pause units and mark the main clause and subordinate verbs. Tints sit on the words only, not on spaces or punctuation. Non-finite verbs can be shown on demand.
+- **Skeleton**: modifiers fade back so the core of each sentence (subject, verb, object or complement) and its signposts (contrast, cause, clause markers) stand out.
 
-`Alt + 点击` 任意句子（或选中后在浮动栏点**拆句**），底部原地展开该句的主干、路标与完整动词链，按 `Esc` 收起——不跳页、不丢滚动位置。
+### Break down a hard sentence in place
 
-### 顺手标词、记手札、带给 AI
+`Alt + click` any sentence (or select it and choose **拆句** ("break down") in the floating bar). The main clause, signposts and full verb chain open right below it. `Esc` closes it; your scroll position stays where it was.
 
-- **无摩擦标词**：选中单词或短语，点浮动栏或连按两次 `[` / `]` 即刻写入 `[[双链]]`（支持西语重音与组合字符，可逐次撤销）。正文绝不被自动改动，只有主动标词才写源文件。
-- **手札与问题**：右侧边栏随手摘录原句、写手札（保存为 `Notes/reading-notes/` 普通 Markdown，卸载插件照样可读），并可追踪阅读问题或置顶当前阅读目标。
-- **带给 AI**：一键整理正文、目标、选段、草稿与已标词为结构化 Markdown，直接粘贴到 Claude、ChatGPT 或 Codex。
-- **原生联动**：支持原生页面预览（`Ctrl/⌘ + 悬停`）、核心大纲定位与滚动同步，以及页内查找（`Ctrl/⌘ + F`）。
+### Mark words, keep notes, hand it to an AI
 
-## 离线且极速
+- **Word links**: select a word or phrase and use the floating bar, or press `[` or `]` twice, to write a `[[link]]` into the note. Accents and combining characters in Spanish are handled, and each mark can be undone. This is the only time the source note is changed.
+- **Notes and questions**: the side panel collects quoted sentences and your notes, saved as plain Markdown under `Notes/reading-notes/`, so they stay readable without the plugin. You can also track reading questions and pin a reading goal.
+- **Copy for AI** (带给 AI): one click assembles the text, your goal, selected passages, drafts and marked words into structured Markdown for Claude, ChatGPT or Codex.
+- **Works with the core features**: page preview (`Ctrl/Cmd + hover`), the core Outline view with scroll sync, and in-article search (`Ctrl/Cmd + F`).
 
-- **零 Python，装完即用**：插件本体仅 3 个文件（约 353 KB）。首次开启分析时按需下载对应语种离线包（约 3 MB，SHA-256 校验，存在库外本机缓存目录，不污染库同步）；网络受限时支持导入本地包或配置镜像。
-- **毫秒级离线体验**：内置 WASM + 多核并发引擎。以 95 KB 真实英文教材章节为例，首屏着彩约 **5 ms**、整章分析约 **0.3 秒**，视图切换与查找全程 60fps；改动段落后只重算修改过的段落。完整数据见 [性能优化与实测报告](docs/performance-optimization.md)。
-- **引擎自由选**：默认本地离线（免费、断网可用）；也可在 **Obsidian 设置 → 精读** 接入任意 OpenAI 兼容云端模型，或切回旧版 Python。
+## Fast and offline
 
-## 安装与上手
+- **Nothing to install**: the plugin is three files (about 360 KB). The first time you analyse a language, it downloads a compact language pack (about 3 MB, SHA-256 verified) into a cache folder outside your vault. You can also import a pack file or point to a mirror.
+- **Millisecond-level analysis**: a built-in WASM engine with multi-core workers. On a 95 KB English textbook chapter, the first screen is coloured in about 5 ms and the whole chapter in about 0.3 s. Editing a paragraph re-analyses only that paragraph. Measurements: [performance notes](docs/performance-optimization.md) (Chinese).
+- **Choose the engine**: local offline by default (free, works without a network). In the plugin settings you can instead connect any OpenAI-compatible API, or use a local Python install.
 
-1. **安装插件**
-   - **BRAT**：添加仓库 `Schemingboy/obsidian-english-reading-assistant`。
-   - **手动安装**：从 [Releases](https://github.com/Schemingboy/obsidian-english-reading-assistant/releases/latest) 下载 `main.js`、`styles.css`、`manifest.json`，放入 `<Vault>/.obsidian/plugins/english-reading-assistant/`，在 Obsidian 设置中启用「精读」。
-2. **打开精读**：打开任意英／西语 Markdown 笔记，点左侧书本图标，或从命令面板运行「打开当前文章精读」。
-3. **自动识别语言**：首次打开自动判别 `EN` / `ES` 并按篇记忆，也可在顶栏手动切换。
+## Install
 
-| 快捷键 | 作用 |
+1. **Install the plugin**
+   - **Community plugins**: search for "English Reading Assistant" in Settings → Community plugins (once the listing is approved).
+   - **BRAT**: add the repository `Schemingboy/obsidian-english-reading-assistant`.
+   - **Manual**: download `main.js`, `styles.css` and `manifest.json` from the [latest release](https://github.com/Schemingboy/obsidian-english-reading-assistant/releases/latest) into `<Vault>/.obsidian/plugins/english-reading-assistant/`, then enable "English Reading Assistant".
+2. **Open a note**: open any English or Spanish Markdown note and click the book icon in the left ribbon, or run the command 打开当前文章精读 ("open close reading for the current note").
+3. **Language detection**: each note is detected as `EN` or `ES` the first time and remembered; you can switch it in the top bar.
+
+| Shortcut | Action |
 | --- | --- |
-| `Alt + 点击` | 原地拆开当前句 |
-| 选词后连按两次 `[` / `]` | 写入生词双链 `[[word]]` |
-| `Ctrl/⌘ + F` | 页内查找 |
-| `Ctrl/⌘ + Enter` | 保存当前手札（边栏编辑区） |
-| `Esc` | 收起拆句、查找栏或浮层 |
+| `Alt + click` | Break down the sentence in place |
+| Select, then `[` or `]` twice | Write a `[[word]]` link |
+| `Ctrl/Cmd + F` | Search in the article |
+| `Ctrl/Cmd + Enter` | Save the current note (side panel editor) |
+| `Esc` | Close the breakdown, search bar or popover |
 
-## 隐私与边界
+No default hotkeys are registered; all shortcuts above work inside the reading view only.
 
-- 离线模式全程本地计算，不上传任何内容；语言包与可选云端密钥均存放在库外本机目录，不写入库内 `data.json`。
-- 自动跳过带 `sensitive: true` 或 `scope: skip/meta` 的笔记，以及代码块、数学公式与嵌入内容。
-- 离线分析基于轻量统计模型（spaCy `en_core_web_sm` / `es_core_news_sm`），用于降低长文阅读阻力，不作为语法考试判分依据。
+## Privacy, network and files
 
-## 延伸文档
+- **Network use**: the plugin goes online in two cases only. (1) The first time you enable a language, it downloads that language pack from this repository's GitHub release `models-v1` and checks its SHA-256 hash; you can import a local pack or set a mirror instead. (2) If you choose the cloud engine in settings, the paragraphs you are reading are sent to the OpenAI-compatible endpoint and key that you enter. The default offline engine makes no network requests.
+- **Files outside the vault**: language packs, their pre-packed cache and, when the app's secret storage is not available, the cloud API key are kept in a local cache folder so they are not synced with your vault: `%LOCALAPPDATA%\obsidian-jingdu` on Windows, `~/Library/Caches/obsidian-jingdu` on macOS, `$XDG_CACHE_HOME/obsidian-jingdu` on Linux. The optional local Python engine runs the Python interpreter you configure.
+- **Clipboard**: written only when you click 带给 AI (Copy for AI).
+- No account, payment, ads or telemetry.
+- Notes with `sensitive: true` or `scope: skip/meta` in their frontmatter are skipped, as are code blocks, math and embeds.
+- The offline analysis uses small statistical models (spaCy `en_core_web_sm` / `es_core_news_sm`). It is meant to make long texts easier to read, not to grade grammar.
 
-- [性能优化与实测数据](docs/performance-optimization.md) — 100× 提速架构与各环境基准数据
-- [配色与对比度设计](docs/color-design.md) — 日／夜间 WCAG AA 配色依据
-- [开发与测试指南](docs/development.md) — 目录结构、分析器协议、同步与回归校验
-- [更新记录](CHANGELOG.md) — 完整版本迭代历史
+### How it differs from similar plugins
 
-采用 [MIT 许可证](LICENSE)。
+Plugins such as English Reading Companion turn highlighted passages into study notes. This plugin works on the whole article as you read: it colours sense groups and sentence skeletons across the text, breaks down any sentence in place, and keeps the source note unchanged.
+
+## More
+
+- [Performance notes](docs/performance-optimization.md), [colour and contrast design](docs/color-design.md), [development and testing](docs/development.md) (Chinese)
+- [Changelog](CHANGELOG.md) (Chinese)
+
+Released under the [MIT License](LICENSE).

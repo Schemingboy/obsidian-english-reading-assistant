@@ -5105,7 +5105,7 @@ class Reader extends FileView {
     this.detailMarks = [];
     this.inspectedSentence = null;
     if (this.article) this.clearSearchHighlight();
-    this.searchHighlightStyle = null;
+    this.searchHighlight = null;
     this.contentEl.empty();
     this.child?.unload(); this.previewChild = null; this.child = new Component(); this.child.load();
     this.lastWordRange = null; this.bracket = null;
@@ -5198,9 +5198,6 @@ class Reader extends FileView {
 
     // Inline find bar (hidden until Ctrl+F)
     this.searchBar = this.contentEl.createDiv('era-search'); this.searchBar.hidden = true;
-    this.searchHighlightStyle = this.contentEl.createEl('style', {
-      text: `::highlight(era-search-${this.leaf.id}) { background-color: var(--text-highlight-bg); color: var(--text-normal); }`
-    });
     const searchBox = this.searchBar.createDiv('era-search-box');
     setIcon(searchBox.createSpan({ cls: 'era-search-icon', attr: { 'aria-hidden': 'true' } }), 'search');
     this.searchInput = searchBox.createEl('input', { attr: { type: 'text', placeholder: '查找…', 'aria-label': '查找正文', autocomplete: 'off', spellcheck: 'false' } });
@@ -6030,7 +6027,12 @@ class Reader extends FileView {
 
   openSearch() { this.searchBar.hidden = false; this.searchInput.focus({ preventScroll: true }); this.searchInput.select(); if (this.searchInput.value) this.findText(0); }
   closeSearch() { this.searchBar.hidden = true; this.article.focus({ preventScroll: true }); this.clearSearchHighlight(); }
-  clearSearchHighlight() { this.article.ownerDocument.defaultView.CSS?.highlights?.delete(`era-search-${this.leaf.id}`); }
+  // One static highlight name per window (styled in styles.css); only the view that set it may clear it.
+  clearSearchHighlight() {
+    const registry = this.article.ownerDocument.defaultView.CSS?.highlights;
+    if (registry && this.searchHighlight && registry.get('era-search') === this.searchHighlight) registry.delete('era-search');
+    this.searchHighlight = null;
+  }
 
   findText(direction) {
     const query = this.searchInput.value;
@@ -6060,10 +6062,9 @@ class Reader extends FileView {
     if (targetChild) this.ensureElementDecorated(targetChild.node);
     const range = this.textRange(hit.start, hit.end), win = this.article.ownerDocument.defaultView;
     range.startContainer.parentElement.scrollIntoView({ block: 'center' });
-    if (win.CSS?.highlights && win.Highlight) win.CSS.highlights.set(`era-search-${this.leaf.id}`, new win.Highlight(range));
-    if (!this.searchHighlightStyle) {
-      this.searchHighlightStyle = this.contentEl.createEl('style');
-      this.searchHighlightStyle.textContent = `::highlight(era-search-${this.leaf.id}) { background-color: var(--text-highlight-bg); color: var(--text-normal); }`;
+    if (win.CSS?.highlights && win.Highlight) {
+      this.searchHighlight = new win.Highlight(range);
+      win.CSS.highlights.set('era-search', this.searchHighlight);
     }
     this.searchCount.textContent = `${this.searchIndex + 1} / ${hits.length}`;
     this.findPrevious.disabled = this.findNext.disabled = false;
@@ -7496,7 +7497,6 @@ class ReadingPlugin extends Plugin {
     this.outlineAdapters?.clear();
     this.disposeAllWorkers();
     this.loadedModels?.clear();
-    this.app.workspace.detachLeavesOfType(TYPE);
     this.flush().catch(e => console.error('精读草稿保存失败', e));
   }
 }

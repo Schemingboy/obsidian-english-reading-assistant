@@ -1180,3 +1180,6 @@
     scroll-behavior: auto !important;
   }
 }
+
+/* Find-in-article match (CSS Custom Highlight API, name set in main.js). */
+::highlight(era-search) { background-color: var(--text-highlight-bg); color: var(--text-normal); }
