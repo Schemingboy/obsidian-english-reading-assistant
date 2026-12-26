@@ -1,8 +1,8 @@
 # 更新记录
 
-## 1.2.1 — 2026-12-27（社区插件目录上架准备）
+## 1.2.1 — 2026-12-26（社区插件目录上架准备）
 
-- **英文名称与描述**：`manifest.json` 的 `name` 改为 `English Reading Assistant`，`description` 改为英文，符合社区插件目录「优先英文、仅基本拉丁字符」的要求；插件 `id` 保持 `english-reading-assistant` 不变，已有安装目录与 `data.json` 不受影响。界面文字仍为中文。
+- **英文名称与描述**：`manifest.json` 的 `name` 改为 `Sentence Prism - Close reading and sentence structure`，`description` 改为英文，符合社区插件目录「优先英文、仅基本拉丁字符」的要求；插件 `id` 保持 `english-reading-assistant` 不变，已有安装目录与 `data.json` 不受影响。界面文字仍为中文。
 - **根目录元数据**：新增根目录 `manifest.json` 与 `versions.json`（目录服务读取默认分支根目录的 `manifest.json`），并由 `scripts/check-manifest.py` 校验根目录与 `plugin/manifest.json` 一致、版本号与 `versions.json`／更新记录对齐。
 - **页内查找高亮改用静态样式**：查找命中的 `::highlight(era-search)` 规则移入 `styles.css`，不再在运行时创建 `<style>` 元素。
 - **修复查找命中不显色**：Obsidian 1.16.2 默认主题下 `--text-highlight-bg` 为空，命中背景变成透明；现在依次回退到 `--highlight-background` 和固定黄色。

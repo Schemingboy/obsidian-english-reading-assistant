@@ -1,6 +1,6 @@
 {
   "id": "english-reading-assistant",
-  "name": "English Reading Assistant",
+  "name": "Sentence Prism - Close reading and sentence structure",
   "version": "1.2.1",
   "minAppVersion": "1.8.0",
   "description": "Read English and Spanish articles closely with offline sentence analysis: sense groups, sentence skeletons, in-place sentence breakdowns, word links and reading notes.",

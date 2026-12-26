@@ -1,4 +1,4 @@
-# English Reading Assistant
+# Sentence Prism
 
 **English** · [简体中文](README.zh-CN.md)
 
@@ -39,9 +39,9 @@ Read long English and Spanish articles closely inside your vault. Long sentences
 ## Install
 
 1. **Install the plugin**
-   - **Community plugins**: search for "English Reading Assistant" in Settings → Community plugins (once the listing is approved).
+   - **Community plugins**: search for "Sentence Prism" in Settings → Community plugins (once the listing is approved).
    - **BRAT**: add the repository `Schemingboy/obsidian-english-reading-assistant`.
-   - **Manual**: download `main.js`, `styles.css` and `manifest.json` from the [latest release](https://github.com/Schemingboy/obsidian-english-reading-assistant/releases/latest) into `<Vault>/.obsidian/plugins/english-reading-assistant/`, then enable "English Reading Assistant".
+   - **Manual**: download `main.js`, `styles.css` and `manifest.json` from the [latest release](https://github.com/Schemingboy/obsidian-english-reading-assistant/releases/latest) into `<Vault>/.obsidian/plugins/english-reading-assistant/`, then enable "Sentence Prism".
 2. **Open a note**: open any English or Spanish Markdown note and click the book icon in the left ribbon, or run the command 打开当前文章精读 ("open close reading for the current note").
 3. **Language detection**: each note is detected as `EN` or `ES` the first time and remembered; you can switch it in the top bar.
 

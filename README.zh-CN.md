@@ -40,7 +40,7 @@
 
 1. **安装插件**
    - **BRAT**：添加仓库 `Schemingboy/obsidian-english-reading-assistant`。
-   - **手动安装**：从 [Releases](https://github.com/Schemingboy/obsidian-english-reading-assistant/releases/latest) 下载 `main.js`、`styles.css`、`manifest.json`，放入 `<Vault>/.obsidian/plugins/english-reading-assistant/`，在 Obsidian 设置中启用「English Reading Assistant」（界面中显示为「精读」）。
+   - **手动安装**：从 [Releases](https://github.com/Schemingboy/obsidian-english-reading-assistant/releases/latest) 下载 `main.js`、`styles.css`、`manifest.json`，放入 `<Vault>/.obsidian/plugins/english-reading-assistant/`，在 Obsidian 设置中启用「Sentence Prism」（界面中显示为「精读」）。
 2. **打开精读**：打开任意英／西语 Markdown 笔记，点左侧书本图标，或从命令面板运行「打开当前文章精读」。
 3. **自动识别语言**：首次打开自动判别 `EN` / `ES` 并按篇记忆，也可在顶栏手动切换。
 

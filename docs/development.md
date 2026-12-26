@@ -7,7 +7,7 @@
 - `plugin/main.js`：Obsidian 插件主入口、`Reader`（`FileView`）、内联 `spacy-lite` 引擎、双模 `SpacyWorkerPool`（Electron Web Worker / Node `worker_threads` + `SharedArrayBuffer`）、`.erac` 预打包缓存、按块紧凑缓存（`b2-*.json`）、视口优先流式分析与 `IntersectionObserver` 惰性装饰、可选云端引擎与 `ReadingSettingTab`。
 - `plugin/spacy-lite.js`：独立可测试的 WASM/JS spaCy v3.8 推理与英／西语阅读规则模块；修改后执行 `node scripts/bundle-spacy-lite.js` 同步进 `plugin/main.js`（CI 经 `--check` 强制校验一致）。
 - `plugin/styles.css`：日间／夜间统一纸面布局、`content-visibility: auto` 渲染隔离、三透镜配色、按需语言包提示条、浮动选区栏、拆句托盘与动效系统。
-- `plugin/manifest.json`：插件元信息（`id: "english-reading-assistant"`，`name: "English Reading Assistant"`，界面显示「精读」）。根目录 `manifest.json` 必须与它逐字节一致（社区插件目录读取根目录那份），`versions.json` 记录各版本的 `minAppVersion`；发版前运行 `python scripts/check-manifest.py`。
+- `plugin/manifest.json`：插件元信息（`id: "english-reading-assistant"`，`name: "Sentence Prism - Close reading and sentence structure"`，界面显示「精读」）。根目录 `manifest.json` 必须与它逐字节一致（社区插件目录读取根目录那份），`versions.json` 记录各版本的 `minAppVersion`；发版前运行 `python scripts/check-manifest.py`。
 - `plugin/analyzer.py`：保留的旧版 Python spaCy 分析器（仅当用户在设置中选择「本地 Python（旧版）」时使用）。
 - `scripts/export-spacy-lite.py`：从官方 `en_core_web_sm` / `es_core_news_sm` 导出紧凑 FP16 `.era.gz` 语言包（约 3.0 MB／语种）及 `packs-manifest.json`。
 
