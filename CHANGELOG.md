@@ -5,6 +5,7 @@
 - **英文名称与描述**：`manifest.json` 的 `name` 改为 `English Reading Assistant`，`description` 改为英文，符合社区插件目录「优先英文、仅基本拉丁字符」的要求；插件 `id` 保持 `english-reading-assistant` 不变，已有安装目录与 `data.json` 不受影响。界面文字仍为中文。
 - **根目录元数据**：新增根目录 `manifest.json` 与 `versions.json`（目录服务读取默认分支根目录的 `manifest.json`），并由 `scripts/check-manifest.py` 校验根目录与 `plugin/manifest.json` 一致、版本号与 `versions.json`／更新记录对齐。
 - **页内查找高亮改用静态样式**：查找命中的 `::highlight(era-search)` 规则移入 `styles.css`，不再在运行时创建 `<style>` 元素。
+- **修复查找命中不显色**：Obsidian 1.16.2 默认主题下 `--text-highlight-bg` 为空，命中背景变成透明；现在依次回退到 `--highlight-background` 和固定黄色。
 - **卸载时不再关闭阅读视图**：去掉 `onunload` 中的 `detachLeavesOfType`，按官方插件指南让 Obsidian 在更新插件后恢复原有标签页位置。
 - **英文 README**：`README.md` 改为英文，中文说明移至 `README.zh-CN.md`，两页互链；补充联网、库外文件与剪贴板使用说明。
 
