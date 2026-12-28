@@ -1,5 +1,6 @@
 """Run with ../.runtime/Scripts/python.exe check.py from this folder."""
 import json
+from pathlib import Path
 import spacy
 from analyzer import analyze
 
@@ -150,9 +151,81 @@ spine_samples = [
         [('subject', 'he'), ('predicate', 'was'), ('predicate', 'viewed'), ('complement', 'as the voice')],
         [('cause', 'Since')],
     ),
+    (
+        'The term Mycenaean is derived from Mycenae, a remarkable fortified site first excavated by the amateur German archaeologist Heinrich Schliemann.',
+        [('subject', 'The term Mycenaean'), ('predicate', 'is derived'), ('complement', 'from Mycenae')],
+        [],
+    ),
+    (
+        'The free citizenry included peasants, soldiers, and artisans, and the lowest rung of the social ladder consisted of serfs and slaves.',
+        [('subject', 'The free citizenry'), ('predicate', 'included'), ('complement', 'peasants, soldiers, and artisans'), ('subject', 'the lowest rung of the social ladder'), ('predicate', 'consisted'), ('complement', 'of serfs and slaves')],
+        [],
+    ),
+    (
+        'Underlying them all is the clear message, as one commentator has observed, that “men will still come and go like the generations of leaves in the forest; that [man] will still be weak, and the gods strong and incalculable; that the quality of a man matters more than his achievement; that violence and recklessness will still lead to disaster, and that this will fall on the innocent as well as on the guilty.',
+        [('complement', 'Underlying them all'), ('predicate', 'is'), ('subject', 'the clear message')],
+        [('relative', 'that'), ('relative', 'that'), ('addition', 'and'), ('addition', 'and')],
+    ),
 ]
-spine_blocks = analyze(spacy.load('en_core_web_sm', disable=['ner']), [s[0] for s in spine_samples])['blocks']
+spine_nlp = spacy.load('en_core_web_sm', disable=['ner'])
+noun = 'the lowest rung of the social ladder'
+tail = 'of serfs and slaves'
+list_lead = 'The free citizenry included peasants, soldiers, and artisans, and '
+cases = []
+for tense in ('consisted', 'consists', 'had consisted'):
+    for lead in ('', 'The city grew. ', list_lead, 'The king ruled, and '):
+        subject = noun if lead.endswith('and ') else noun.capitalize()
+        cases.append((f'{lead}{subject} {tense} {tail}.', lead, subject, tense))
+contexts = analyze(spine_nlp, [case[0] for case in cases])['blocks']
+for (text, lead, subject, tense), block in zip(cases, contexts, strict=True):
+    assert [(c['role'], c['text']) for c in block['core'] if c['start'] >= len(lead)] == [
+        ('subject', subject), ('predicate', tense), ('complement', tail)], (text, block['core'])
+    assert [(c['role'], c['chain']) for c in block['predicates'] if c['start'] >= len(lead)] == [
+        ('main', tense)] * len(tense.split()), text
+    if lead == list_lead:
+        assert block['core'][2]['text'] == 'peasants, soldiers, and artisans'
+        assert any(g['text'].strip() == f'{tense} {tail}.' for g in block['groups']), text
+roles = [
+    ('The lowest rung of the social ladder developed slowly.', 'developed', 'main'),
+    (f'Historians found that {noun} consisted {tail}.', 'consisted', 'subordinate'),
+    (f'They left because {noun} consisted {tail}.', 'consisted', 'subordinate'),
+    ('This vase painting of the seventh century B.C. shows two groups of hoplite warriors engaged in battle.', 'engaged', 'nonfinite'),
+    ('It was a time of brilliant achievement, much of it associated with the flowering of democracy in Athens.', 'associated', 'nonfinite'),
+    ('The rivalry led to the bitter warfare that ultimately devastated Greek society.', 'devastated', 'subordinate'),
+    ('Not all attended, however, and the number present at the meetings was limited.', 'attended', 'main'),
+    ('The guards found men and women and children injured in the fire.', 'injured', 'nonfinite'),
+    (f'The free citizenry included peasants, soldiers and artisans and {noun} consisted {tail}.', 'consisted', 'main'),
+    ('The report published last year caused a debate.', 'published', 'nonfinite'),
+    ('The committee elected by the workers.', 'elected', 'nonfinite'),
+    ('The documents had been carefully examined.', 'examined', 'main'),
+    ('The workers wanted to leave.', 'leave', 'nonfinite'),
+]
+for (text, word, role), block in zip(roles, analyze(spine_nlp, [case[0] for case in roles])['blocks'], strict=True):
+    pred = next(c for c in block['predicates'] if c['text'] == word)
+    assert pred['role'] == role, text
+    assert any(c['role'] == 'predicate' and c['start'] <= pred['start'] and pred['end'] <= c['end']
+               for c in block['core']) == (role == 'main'), text
+print(json.dumps({'clause_contexts': len(cases), 'role_checks': len(roles), 'status': 'passed'}))
+
+quote, outer, _ = spine_samples[-1]
+prefix = 'The writer offers several lessons. Readers still study them. '
+for end in ('', '”'):
+    block = analyze(spine_nlp, [prefix + quote + end])['blocks'][0]
+    assert [(c['role'], c['text']) for c in block['core'] if c['start'] >= len(prefix)] == outer
+spine_blocks = analyze(spine_nlp, [s[0] for s in spine_samples])['blocks']
+assert [g['text'].strip() for g in spine_blocks[-2]['groups']] == [
+    'The free citizenry', 'included peasants, soldiers, and artisans,',
+    'and the lowest rung of the social ladder', 'consisted of serfs and slaves.'
+]
 for (text, exp_core, exp_signals), block in zip(spine_samples, spine_blocks):
     assert [(c['role'], c['text']) for c in block['core']] == exp_core, (text, block['core'])
     assert [(g['kind'], g['text']) for g in block['signals']] == exp_signals, (text, block['signals'])
 print(json.dumps({'spine_contracts': len(spine_samples), 'status': 'passed'}))
+
+
+frames = json.loads(Path(__file__).with_name("check-spine.json").read_text(encoding="utf-8"))
+blocks = analyze(spine_nlp, [row[0] for row in frames])["blocks"]
+for (text, *expected), block in zip(frames, blocks, strict=True):
+    actual = [c["text"] for c in block["core"]]
+    assert actual == expected, (text, expected, actual)
+print(json.dumps({"frame_cases": len(frames), "status": "passed"}))

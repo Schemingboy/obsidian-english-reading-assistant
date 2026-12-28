@@ -25,13 +25,19 @@
 | 配色与对比度、统一纸面边栏 | [styles.css](../plugin/styles.css)、[配色设计](color-design.md) | [check-colors.py](../plugin/check-colors.py) |
 | 源码同步与冲突保护 | [sync.py](../scripts/sync.py) | [check-sync.py](../scripts/check-sync.py) |
 
-## 分析器协议（EN r7 / ES r3）
+## 英语句骨回归
+
+[共享样本](../plugin/check-spine.json) 每行的第一项是原句，后续各项是按原文顺序排列的预期句骨片段。修改规则时，同时补充应选和应排除的例子。例如，主句中保留 `consisted of` 的补语，关系从句中的同一搭配不进入主句句骨。
+
+在项目根目录运行 `node plugin/check-spacy-lite.js` 和 `.runtime\Scripts\python.exe plugin/check.py` 核对两套引擎。另用 `node plugin/check.js` 核对缓存与标注。修改分析结果时同步更新英语协议版本并重新打包，防止阅读器复用旧缓存。
+
+## 分析器协议（EN r14 / ES r3）
 
 `spacy-lite.js`（及兼容的 `analyzer.py`）接收 `{ "texts": [...], "language": "en" | "es" }`，返回：
 
 ```json
 {
-  "version": "spacy-en-sm-3.8.0-r7",
+  "version": "spacy-en-sm-3.8.0-r14",
   "language": "en",
   "blocks": [
     {

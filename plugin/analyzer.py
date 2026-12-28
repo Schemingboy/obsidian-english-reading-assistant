@@ -1,10 +1,11 @@
 """Local dependency parsing. JSON in/out; offsets use JavaScript UTF-16 units."""
 import json
+import re
 import sys
 import unicodedata
 from spacy.language import Language
 
-VERSION = "spacy-en-sm-3.8.0-r7"
+VERSION = "spacy-en-sm-3.8.0-r14"
 VERSIONS = {"en": VERSION, "es": "spacy-es-sm-3.8.0-r3"}
 MODELS = {"en": "en_core_web_sm", "es": "es_core_news_sm"}
 COMPACT_WORDS = 8
@@ -62,10 +63,15 @@ def reading_era_sentences(doc):
     return doc
 
 
-def reading_cuts(doc, chains, language="en"):
+def reading_cuts(doc, chains, language="en", coordination=None):
     """Structural boundaries first; optional modifiers never create tiny pieces."""
     text = doc.text
     cuts = {0, len(text)}
+    for _, _, subject in (coordination or {}).values():
+        cuts.add(doc[subject.left_edge.i - 1].idx)
+        predicate_start = subject.right_edge.i + 1
+        if predicate_start - subject.left_edge.i >= MIN_MODIFIER_WORDS:
+            cuts.add(doc[predicate_start].idx)
     words = [0] * (len(text) + 1)
     for token in doc:
         if not token.is_punct and not token.is_space:
@@ -534,7 +540,9 @@ def _extract_atomic_np(doc, head, language, p_depth, max_base=4, allow_of=True, 
             if prep_tok is not None:
                 break
 
-    if prep_tok is not None and pobj is not None and not any(gc.dep_.split(":")[0] in _OF_CLAUSE_DEPS for gc in pobj.children):
+    if prep_tok is not None and pobj is not None and (
+            (language == "en" and _EN_UNIT.fullmatch(head.lower_)) or
+            not any(gc.dep_.split(":")[0] in _OF_CLAUSE_DEPS for gc in pobj.children)):
         pobj_chain = _collect_conj_chain(doc, pobj, p_depth, exclude_deps)
         if len(pobj_chain) == 1:
             p_span = _extract_tight_np(doc, pobj, language, p_depth, max_of_pobj, exclude_deps)
@@ -557,13 +565,16 @@ def _extract_atomic_np(doc, head, language, p_depth, max_base=4, allow_of=True, 
     return {**base, "absorbed_of": False, "base_only": base}
 
 
-def _extract_coordinated_np(doc, head, language, p_depth, max_base=4, allow_of=True, max_of_pobj=3, max_total_of=7, max_total=9, max_items=3, exclude_deps=None):
+def _extract_coordinated_np(doc, head, language, p_depth, max_base=4, allow_of=True, max_of_pobj=3, max_total_of=7, max_total=9, max_items=3, exclude_deps=None, stop_before=None):
     hd = p_depth[head.i]
     s0 = _extract_atomic_np(doc, head, language, p_depth, max_base, allow_of, max_of_pobj, max_total_of, exclude_deps)
     if not s0["indices"]:
         return {"indices": [], "start": -1, "end": -1, "admitted_all": False}
 
     chain = _collect_conj_chain(doc, head, p_depth, exclude_deps)
+
+    if stop_before is not None:
+        chain = [t for t in chain if t.i < stop_before]
 
     # Invariant C2: skip comma-wrapped disjunctive gloss ", or X,"
     if len(chain) == 2:
@@ -626,8 +637,190 @@ def _extract_coordinated_np(doc, head, language, p_depth, max_base=4, allow_of=T
     return {**s0, "admitted_all": len(chain) == 1}
 
 
-def extract_core(doc, main_entries, span_fn, language="en"):
+# Match the lite engine's surface forms, including irregular past tenses.
+_EN_FRAMES = {form: preps.split() for forms, preps in (
+    ("consist consists consisted consisting", "of in"),
+    ("depend depends depended depending rely relies relied relying insist insists insisted insisting count counts counted counting", "on upon"),
+    ("agree agrees agreed agreeing", "on upon with to"),
+    ("object objects objected objecting refer refers referred referring lead leads led leading belong belongs belonged belonging contribute contributes contributed contributing", "to"),
+    ("suffer suffers suffered suffering prevent prevents prevented preventing derive derives derived deriving learn learns learned learnt learning protect protects protected protecting", "from"),
+    ("accuse accuses accused accusing deprive deprives deprived depriving remind reminds reminded reminding convince convinces convinced convincing", "of"),
+    ("place places placed placing put puts putting", "on in at into under"),
+    ("turn turns turned turning transform transforms transformed transforming convert converts converted converting", "into"),
+    ("look looks looked looking", "after for at"),
+    ("base bases based basing focus focuses focused focusing concentrate concentrates concentrated concentrating", "on"),
+    ("last lasts lasted lasting account accounts accounted accounting", "for"),
+    ("deal deals dealt dealing cope copes coped coping", "with"),
+) for form in forms.split()}
+_EN_UNIT = re.compile(r"numbers?|amounts?|groups?|collections?|sets?|series|pairs?|pieces?|parts?|portions?|slices?|bowls?|cups?|glasses|glass|bottles?|boxes|box|kinds?|types?|sources?|variety|varieties|majority|minority|lots?|dozens?|hundreds?|thousands?|millions?|billions?|half|most|many|some|all|each|one|two|three|few|several|much|rest|plenty|range|percent")
+_EN_TIME = re.compile(r"monday|tuesday|wednesday|thursday|friday|saturday|sunday|january|february|march|april|may|june|july|august|september|october|november|december|noon|midnight|dawn|dusk|century|centuries|decades?|years?|months?|weeks?|days?|hours?|minutes?|seconds?|mornings?|evenings?|nights?")
+_EN_BE = {"am", "is", "are", "was", "were", "be", "been", "being", "'s", "'re", "'m"}
+
+
+def _select_prep(verb, has_object, depth):
+    frame = _EN_FRAMES.get(verb.lower_, ())
+    inverted = any(c.dep_ == "nsubj" and c.i > verb.i for c in verb.children)
+    candidates = []
+    for p in verb.children:
+        if p.dep_ != "prep" and not (p.dep_ == "dative" and p.pos_ == "ADP"):
+            continue
+        if depth[p.i] != depth[verb.i] or (p.i < verb.i and not inverted):
+            continue
+        obj = next((t for t in p.children if t.dep_ in ("pobj", "pcomp")), None)
+        if obj is None:
+            continue
+        temporal = p.lower_ in ("at", "in", "on", "for", "from", "after") and (
+            _EN_TIME.fullmatch(obj.lower_) or (p.lower_ != "for" and re.fullmatch(r"[0-9]{3,4}", obj.text)))
+        if p.lower_ == "as" and any(c.dep_ == "advcl" and c.i > obj.i and
+                                   not any(t.dep_ == "mark" for t in c.children) for c in verb.children):
+            continue
+        governed = p.lower_ in frame or p.dep_ == "dative"
+        # Only recover a displaced argument across a short intervening adjunct.
+        if not governed and p.i > verb.i and (temporal or obj.dep_ == "pcomp"):
+            nested = next((t for t in obj.children if t.dep_ == "prep" and t.lower_ in frame
+                           and obj.i < t.i <= obj.i + 2 and depth[t.i] == depth[verb.i]
+                           and any(c.dep_ in ("pobj", "pcomp") for c in t.children)), None)
+            if nested is not None:
+                candidates.append((2, nested))
+        if (temporal and not (governed and any(t.dep_ == "det" for t in obj.children))
+                and verb.lower_ not in _EN_BE and verb.lower_ not in ("last", "lasts", "lasted", "lasting")):
+            continue
+        if governed:
+            candidates.append((3, p))
+        elif not has_object and p.lower_ in _EN_COMP_PREPS and p.i <= verb.i + 2 and obj.dep_ == "pobj":
+            candidates.append((0 if p.i < verb.i else 1, p))
+    return max(candidates, key=lambda pair: pair[0], default=(0, None))[1]
+
+
+def _parallel_objects(doc, verb, head, depth):
+    '''Require parallel modifiers and an overt coordinator before joining across parentheticals.'''
+    chain = _collect_conj_chain(doc, head, depth, None)
+    for c in verb.children:
+        if c.dep_ == "conj" and c.i > head.i and depth[c.i] == depth[head.i] and c.pos_ in ("NOUN", "PROPN"):
+            chain.extend(_collect_conj_chain(doc, c, depth, None))
+    if not 2 <= len(chain) <= 4 or chain[0] != head:
+        return []
+    out, prev, linked, modifiers = [], None, False, 0
+    for item in chain:
+        base = _extract_tight_np(doc, item, "en", depth)
+        if not base["indices"]:
+            return []
+        if prev is not None:
+            gap = [t for t in doc[prev+1:base["start"]] if depth[t.i] == depth[head.i] and not t.is_space]
+            if not gap or any(t.text != "," and t.dep_ != "cc" for t in gap):
+                return []
+            for t in gap:
+                if t.dep_ == "cc":
+                    out.append(t.i)
+                    linked = True
+        out.extend(base["indices"])
+        prev = base["end"]
+        p = next((c for c in item.children if c.dep_ == "prep" and c.lower_ in ("with", "without") and c.i == prev+1), None)
+        obj = next((t for t in p.children if t.dep_ == "pobj"), None) if p is not None else None
+        if obj is not None:
+            np = _extract_tight_np(doc, obj, "en", depth)
+            if np["start"] != p.i + 1:
+                return []
+            out.extend([p.i, *np["indices"]])
+            prev = np["end"]
+            modifiers += 1
+    return out if linked and modifiers >= 2 and len(out) <= 18 else []
+
+
+def _prep_object(doc, verb, p, depth, level):
+    obj = next((t for t in p.children if t.dep_ in ("pobj", "pcomp")), None)
+    if obj is None or depth[obj.i] != depth[p.i] or obj.i <= p.i:
+        return []
+    if obj.dep_ == "pcomp":
+        out = _clause_object(doc, obj, depth, level + 1)
+        if obj.tag_ == "VBG" and any(t.dep_ == "dobj" for t in obj.children) and out:
+            last = max(out)
+            following = next((t for t in verb.children if t.dep_ == "advcl" and t.tag_ == "VBG"
+                              and t.i == last + 2 and doc[last + 1].text == ","
+                              and any(c.dep_ == "dobj" for c in t.children) and any(c.dep_ == "cc" for c in t.children)
+                              and any(c.dep_ == "conj" and c.tag_ == "VBG" and
+                                      any(x.dep_ == "dobj" for x in c.children) for c in t.children)), None)
+            if following is not None:
+                out.extend(_clause_object(doc, following, depth, level + 1))
+        return out
+    parallel = _parallel_objects(doc, verb, obj, depth)
+    if parallel:
+        return parallel
+    np = _extract_coordinated_np(
+        doc, obj, "en", depth, max_base=7, max_total_of=10, max_total=12, max_items=4,
+        allow_of=bool(_EN_UNIT.fullmatch(obj.lower_)))
+    if np["indices"]:
+        last = doc[np["end"]]
+        if last.lower_.endswith("ing"):
+            direct = next((t for t in last.children if t.dep_ == "dobj" and t.i > last.i), None)
+            if direct is not None:
+                np["indices"].extend(_extract_coordinated_np(doc, direct, "en", depth)["indices"])
+    return np["indices"]
+
+
+def _prep_complement(doc, verb, has_object, depth, level=0):
+    p = _select_prep(verb, has_object, depth)
+    if p is None:
+        return []
+    indices = _prep_object(doc, verb, p, depth, level)
+    if not indices:
+        return []
+    out = [p.i, *indices]
+    for c in p.children:
+        if c.dep_ == "neg":
+            out.append(c.i)
+        if c.dep_ != "conj" or c.pos_ != "ADP" or depth[c.i] != depth[p.i]:
+            continue
+        cc = next((t for t in p.children if t.dep_ == "cc" and p.i < t.i < c.i), None)
+        rest = _prep_object(doc, verb, c, depth, level)
+        if cc is None or not rest:
+            continue
+        out.extend([cc.i, c.i, *rest])
+        pre = next((t for t in p.children if t.dep_ == "preconj" or (t.dep_ == "advmod" and t.lower_ == "both")), None)
+        if pre is not None:
+            out.append(pre.i)
+    return out
+
+
+def _small_clause(c):
+    return (c.dep_ == "ccomp" and (c.tag_ == "VB" or c.pos_ == "ADJ")
+            and any(t.dep_ == "nsubj" and t.i < c.i for t in c.children)
+            and not any(t.dep_ in ("mark", "aux", "auxpass", "cop") for t in c.children))
+
+
+def _clause_object(doc, head, depth, level=0):
+    '''Follow selected argument edges without promoting a subordinate predicate.'''
+    if level > 5:
+        return []
+    out = [head.i]
+    has_object = False
+    for c in head.children:
+        if depth[c.i] != depth[head.i]:
+            continue
+        if c.dep_ in ("aux", "auxpass", "mark", "prt", "neg") or (
+                head.dep_ == "pcomp" and c.dep_ == "advmod" and c.i == head.i + 1):
+            out.append(c.i)
+        elif c.dep_ in ("dobj", "attr", "nsubj", "nsubjpass", "oprd") or (c.dep_ == "dative" and c.pos_ != "ADP"):
+            out.extend(_extract_coordinated_np(doc, c, "en", depth)["indices"])
+            if not c.dep_.startswith("nsubj"):
+                has_object = True
+        elif c.dep_ in ("acomp", "xcomp") or _small_clause(c):
+            out.extend(_clause_object(doc, c, depth, level + 1))
+            has_object = True
+        elif (c.dep_ == "conj" and c.tag_ in ("VB", "VBG", "VBN", "JJ")
+              and not any(t.dep_ in ("nsubj", "nsubjpass", "mark") for t in c.children) and not finite_head(c)):
+            cc = next((t for t in head.children if t.dep_ == "cc" and head.i < t.i < c.i), None)
+            rest = _clause_object(doc, c, depth, level + 1)
+            if cc is not None and rest:
+                out.extend([cc.i, *rest])
+    if level < 5 and (head.dep_ == "pcomp" or head.lower_ in _EN_FRAMES or any(t.dep_ == "dative" for t in head.children)):
+        out.extend(_prep_complement(doc, head, has_object, depth, level))
+    return out
+
+
+def extract_core(doc, main_entries, span_fn, language="en", coordination=None):
     """Extract main-clause Spine spans: subject, predicate, and core complement."""
+    coordination = coordination or {}
     p_depth = _compute_paren_depth(doc)
     role_by_index = {}
 
@@ -667,37 +860,45 @@ def extract_core(doc, main_entries, span_fn, language="en"):
                                 assign(sub, "complement")
                             break
         else:
+            split = coordination.get(verb_token.i)
+            subjects = [split[2]] if split else [c for c in verb_token.children if c.dep_ in ("nsubj", "nsubjpass", "csubj", "expl")]
+            if not subjects and verb_token.dep_ == "ROOT" and verb_token.tag_ == "VB":
+                aux = next((c for c in verb_token.children if c.dep_ == "aux" and c.i < verb_token.i), None)
+                gap = doc[aux.i + 1:verb_token.i] if aux is not None else []
+                if (gap and gap[0].dep_ == "det" and gap[-1].dep_ == "compound" and gap[-1].pos_ == "NOUN"
+                        and all(t.dep_ in ("det", "amod", "compound") for t in gap)):
+                    assign([t.i for t in gap], "subject")
+            attr = next((c for c in verb_token.children if c.dep_ == "attr" and c.i > verb_token.i), None)
+            front = next((c for c in subjects if c.dep_ == "csubj" and c.tag_ == "VBG"
+                          and c.left_edge.i == verb_token.sent.start and any(t.dep_ == "dobj" for t in c.children)), None)
+            inverted = (front is not None and attr is not None and verb_token.lower_ in ("is", "are", "was", "were")
+                        and any(t.dep_ == "det" and t.lower_ == "the" for t in attr.children)
+                        and any(t.lower_ == "that" and t.dep_ == "mark" for t in doc[attr.i+1:verb_token.sent.end]))
+            for child in subjects:
+                indices = ([t.i for t in child.subtree if not t.is_punct and not t.is_space]
+                           if child.dep_ == "csubj" else _extract_coordinated_np(doc, child, "en", p_depth)["indices"])
+                assign(indices, "complement" if inverted and child == front else "subject")
+            if clause_head != verb_token and clause_head.dep_ == "ROOT":
+                assign(_extract_coordinated_np(doc, clause_head, "en", p_depth)["indices"], "subject")
+            objects = {c: None for c in verb_token.children if c.dep_ in ("dobj", "attr", "acomp", "oprd")
+                       or (c.dep_ == "dative" and c.pos_ != "ADP")}
             for child in verb_token.children:
-                if child.dep_ in ("nsubj", "nsubjpass", "csubj", "expl"):
-                    assign(_extract_coordinated_np(doc, child, "en", p_depth)["indices"], "subject")
-            has_comp = False
+                if child.dep_ == "advmod" and child.lower_ == "longer":
+                    neg = next((t for t in child.children if t.dep_ == "neg" and t.lower_ == "no"), None)
+                    if neg is not None:
+                        assign([neg.i, child.i], "predicate")
+            for first, obj, subject in coordination.values():
+                if first == verb_token:
+                    objects[obj] = subject.i
+            has_comp = bool(objects)
+            for child, stop in objects.items():
+                indices = _extract_coordinated_np(doc, child, "en", p_depth, stop_before=stop)["indices"]
+                assign(indices, "subject" if inverted and child == attr else "complement")
             for child in verb_token.children:
-                if child.dep_ in ("dobj", "attr", "acomp", "oprd"):
-                    assign(_extract_coordinated_np(doc, child, "en", p_depth)["indices"], "complement")
+                if child.i > verb_token.i and (child.dep_ == "xcomp" or _small_clause(child)):
+                    assign(_clause_object(doc, child, p_depth), "complement")
                     has_comp = True
-            for child in verb_token.children:
-                if child.dep_ == "xcomp" and (not has_comp or child.i > verb_token.i):
-                    sub = {child.i}
-                    for gc in child.children:
-                        if gc.dep_ in ("aux", "auxpass", "mark", "prt", "neg") and gc.i <= child.i + 1:
-                            sub.add(gc.i)
-                        elif gc.dep_ in ("dobj", "attr", "acomp"):
-                            obj_span = _extract_coordinated_np(doc, gc, "en", p_depth, max_base=4, max_total=5)
-                            if obj_span["indices"] and _is_bridge(doc, child.i, obj_span["start"]):
-                                sub.update(obj_span["indices"])
-                    if _ortho_words(doc, sub) <= 6:
-                        assign(sub, "complement")
-                        has_comp = True
-                    break
-            if not has_comp:
-                for child in verb_token.children:
-                    if child.dep_ == "prep" and child.i <= verb_token.i + 2 and child.lower_ in _EN_COMP_PREPS:
-                        pobjs = [gc for gc in child.children if gc.dep_ == "pobj"]
-                        if len(pobjs) == 1:
-                            psp = _extract_coordinated_np(doc, pobjs[0], "en", p_depth, max_base=3, allow_of=False, max_total=5, max_items=2)
-                            if psp["indices"] and _is_bridge(doc, child.i, psp["start"]):
-                                assign([child.i] + psp["indices"], "complement")
-                                break
+            assign(_prep_complement(doc, verb_token, has_comp, p_depth), "complement")
 
     return _merge_token_runs(doc, role_by_index, span_fn)
 
@@ -809,9 +1010,129 @@ def extract_signals(doc, span_fn, language="en"):
     return sorted(signals, key=lambda s: s["start"])
 
 
+def finite_head(tok, restored_subject=None):
+    """Resolve ambiguous regular past forms only in an active clause slot."""
+    if tok.pos_ not in ("VERB", "AUX") or tok.dep_ in ("aux", "auxpass"):
+        return False
+    auxiliaries = [c for c in tok.children if c.dep_ in ("aux", "auxpass")]
+    if any(t.tag_ == "TO" for t in auxiliaries):
+        return False
+    if any("Fin" in t.morph.get("VerbForm") or t.tag_ == "MD" for t in [tok, *auxiliaries]):
+        return True
+    if tok.dep_ == "ROOT" and tok.tag_ == "VB":
+        return True
+    if (tok.tag_ != "VBN" or not tok.lower_.endswith("ed") or auxiliaries
+            or any(c.dep_ in ("agent", "nsubjpass") for c in tok.children)):
+        return False
+    if restored_subject is not None:
+        return restored_subject.i < tok.i
+    if tok.dep_ not in ("ROOT", "conj", "ccomp", "advcl", "relcl"):
+        return False
+    marked = any(c.dep_ == "mark" for c in tok.children)
+    if tok.dep_ == "ROOT" and marked:
+        return False
+    if tok.dep_ in ("ccomp", "advcl") and not marked:
+        return False
+    if tok.dep_ == "relcl" and not any(c.tag_.startswith("W") for c in tok.children):
+        return False
+    return any(c.dep_ in ("nsubj", "csubj") and c.i < tok.i for c in tok.children)
+
+
 def recovered_finite_roles(doc):
-    """Repair an orphan gerund subject whose past-tense verb was tagged VBN."""
+    """Recover clause roles when the parser attaches a clause to the wrong head."""
     recovered = {}
+
+    def has_subject(tok):
+        return any(c.dep_ in ("nsubj", "nsubjpass", "nsubj:pass", "csubj") for c in tok.children)
+
+    coordination = {}
+    closing = {"“": "”", "«": "»", "‘": "’", '"': '"'}
+    for sent in doc.sents:
+        # Require two matching finite verbs, a shared subject and an overt coordinator.
+        for second in sent:
+            if second.tag_ != "VBZ" or second.dep_ not in ("ROOT", "conj") or second.i < sent.start + 2:
+                continue
+            first = doc[second.i - 2]
+            if doc[first.i + 1].text != "," or first.tag_ != "VBZ" or not has_subject(first) or has_subject(second):
+                continue
+            if not ((first.dep_ == "parataxis" and first.head == second and second.dep_ == "ROOT")
+                    or (second.head == first and first.dep_ == "ROOT")):
+                continue
+            k = second.i + 1
+            if k < sent.end and doc[k].text == ",":
+                k += 1
+            if k + 1 >= sent.end or doc[k].dep_ != "cc" or doc[k].head != second:
+                continue
+            final = doc[k + 1]
+            if final.dep_ != "conj" or final.head != second or final.tag_ not in ("VBZ", "NNS"):
+                continue
+            if final.tag_ == "NNS" and any(not t.is_punct for t in final.children):
+                continue
+            recovered[first.i] = recovered[final.i] = "main"
+        for opening in sent:
+            close = closing.get(opening.text)
+            if not close or opening.i == sent.start or doc[opening.i - 1].lower_ != "that":
+                continue
+            end = next((t.i for t in doc[opening.i + 1:sent.end] if t.text == close), sent.end)
+            prior = doc[sent.start:opening.i]
+            outer = next((t for t in prior if t.dep_ == "ccomp" and opening.i < t.head.i < end
+                          and finite_head(t) and has_subject(t) and not any(c.dep_ == "mark" for c in t.children)), None)
+            if outer is not None:
+                recovered[outer.i] = "main"
+            elif not any(t.dep_ == "ROOT" and finite_head(t) for t in prior):
+                continue
+            for inner in doc[opening.i + 1:end]:
+                if finite_head(inner):
+                    recovered[inner.i] = "subordinate"
+
+        # Resolve the list/clause boundary once for both noun phrases.
+        for verb in sent:
+            if verb.i in recovered or any(c.dep_ in ("mark", "agent") for c in verb.children):
+                continue
+            reduced = verb.dep_ == "acl" and verb.tag_ == "VBN"
+            if not reduced and verb.dep_ != "ccomp":
+                continue
+            first = verb.head.head if reduced else verb.head
+            if first.dep_ != "ROOT" or not finite_head(first):
+                continue
+            first_object = next((c for c in first.children if c.dep_ == "dobj"), None)
+            parsed_subject = next((c for c in verb.children if c.dep_ == "nsubj"), None)
+            obj = first_object if first_object is not None else parsed_subject
+            if obj is None or not first.i < obj.i < verb.i or (reduced and verb.head != obj):
+                continue
+            gap = doc[obj.i + 1:verb.i]
+            cc = next((t for t in reversed(list(gap)) if t.dep_ == "cc"), None)
+            if cc is None or not any(t.dep_ == "cc" and t.i < cc.i for t in gap):
+                continue
+            subject = parsed_subject if first_object is not None else None
+            if subject is None:
+                subject = next((t for t in gap if t.i > cc.i and t.dep_ == "conj" and t.pos_ in _COORD_POS), None)
+            if subject is None or subject.left_edge.i != cc.i + 1 or subject.right_edge.i >= verb.i:
+                continue
+            # Repeated conjunctions alone do not establish a clause break.
+            if (reduced and doc[cc.i - 1].text != ","
+                    and not (any(t.i < cc.i and t.text == "," for t in gap) and doc[cc.i + 1].dep_ == "det")):
+                continue
+            if subject != parsed_subject:
+                root = subject
+                while root.dep_ == "conj":
+                    root = root.head
+                if root != obj:
+                    continue
+            if not finite_head(verb, subject):
+                continue
+            if any(t.head != verb or t.dep_ not in ("aux", "auxpass", "neg", "advmod")
+                   for t in doc[subject.right_edge.i+1:verb.i]):
+                continue
+            coordination[verb.i] = (first, obj, subject)
+            recovered[verb.i] = "main"
+
+    for tok in doc:
+        if tok.dep_ != "relcl" or not finite_head(tok) or tok.head.dep_ != "ROOT":
+            continue
+        if any(c.dep_ in ("nsubjpass", "nsubj:pass") for c in tok.children) and not any(c.dep_ == "mark" or c.tag_.startswith("W") for c in tok.children):
+            recovered[tok.i] = "main"
+
     for head in doc:
         if head.tag_ != "VBG" or head.dep_ not in ("ROOT", "ccomp"):
             continue
@@ -825,7 +1146,8 @@ def recovered_finite_roles(doc):
                       and not any(c.dep_ in ("aux", "auxpass") for c in t.children)]
         if len(candidates) == 1:
             recovered[candidates[0].i] = "main" if head.dep_ == "ROOT" else "subordinate"
-    return recovered
+
+    return recovered, coordination
 
 
 def spanish_input(text):
@@ -924,40 +1246,37 @@ def analyze(nlp, texts, language="en"):
         verbs = []
         chains = []
         main_entries = []
-        recovered = recovered_finite_roles(doc)
+        recovered, coordination = recovered_finite_roles(doc)
         for token in doc:
-            if token.pos_ not in ("VERB", "AUX") or token.dep_ in ("aux", "auxpass"):
+            if (token.i not in recovered and token.pos_ not in ("VERB", "AUX")) or token.dep_ in ("aux", "auxpass"):
                 continue
             chain = sorted([token] + [c for c in token.children if c.dep_ in ("aux", "auxpass", "prt", "neg")], key=lambda t: t.i)
-            finite = any("Fin" in t.morph.get("VerbForm") or t.tag_ == "MD" for t in chain)
-            ancestor = token
-            while not finite and ancestor.dep_ == "conj":
-                ancestor = ancestor.head
-                finite = any("Fin" in t.morph.get("VerbForm") or t.tag_ == "MD" for t in [ancestor, *ancestor.children] if t == ancestor or t.dep_ in ("aux", "auxpass"))
-            infinitive = any(t.tag_ == "TO" for t in chain)
-            if infinitive:
-                finite = False
-            if token.dep_ == "ROOT" and token.tag_ == "VB" and not infinitive:
-                finite = True
             head = token
+            split = coordination.get(token.i)
+            finite = finite_head(token, split[2] if split else None)
             while head.dep_ == "conj":
                 head = head.head
+                split = coordination.get(head.i)
+                finite = finite or finite_head(head, split[2] if split else None)
+            if any(t.tag_ == "TO" for t in chain):
+                finite = False
             role = ("main" if head.dep_ == "ROOT" else "subordinate") if finite else "nonfinite"
             if finite and head.dep_ == "ccomp" and head.left_edge.i == head.sent.start:
                 children = list(head.children)
                 if any(c.dep_ in ("nsubj", "nsubjpass", "csubj") for c in children) and not any(c.dep_ == "mark" for c in children):
                     if head.i < head.head.i and any(t.text in (";", ":") for t in doc[head.i:head.head.i]):
                         role = "main"
-            role = recovered.get(token.i, role)
+            role = recovered.get(token.i, recovered.get(head.i, role) if finite else role)
             explanation = " ".join(t.text for t in chain)
             chains.append((chain[0].idx, chain[-1].idx + len(chain[-1])))
             if role == "main":
-                main_entries.append((token, token, chain))
+                clause_head = token.head if token.dep_ == "relcl" and token.head.i >= 0 and token.head.dep_ == "ROOT" else token
+                main_entries.append((clause_head, token, chain))
             for part in chain:
                 verbs.append(span(part.idx, part.idx + len(part), role=role, chain=explanation))
 
         sentences = [span(s.start_char, s.end_char) for s in doc.sents]
-        boundaries = reading_cuts(doc, chains)
+        boundaries = reading_cuts(doc, chains, coordination=coordination)
         chunks = []
         start = 0
         for end in boundaries[1:]:
@@ -966,7 +1285,7 @@ def analyze(nlp, texts, language="en"):
                 start = end
         if chunks and start < len(text):
             chunks[-1] = span(next(i for i, v in enumerate(offsets) if v == chunks[-1]["start"]), len(text))
-        core = extract_core(doc, main_entries, span, "en")
+        core = extract_core(doc, main_entries, span, "en", coordination)
         signals = extract_signals(doc, span, "en")
         results.append(dict(
             groups=chunks,

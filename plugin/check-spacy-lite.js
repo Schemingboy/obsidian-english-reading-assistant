@@ -64,7 +64,7 @@ async function checkEnglish() {
 
   const t1 = performance.now();
   const res = spacyLite.analyze(model, samples.map(s => s[0]));
-  assert.strictEqual(res.version, 'spacy-en-sm-3.8.0-r7');
+  assert.strictEqual(res.version, 'spacy-en-sm-3.8.0-r14');
   assert.strictEqual(res.language, 'en');
   for (let i = 0; i < samples.length; i++) {
     const [text, expected] = samples[i];
@@ -148,7 +148,7 @@ async function checkEnglish() {
     }
   }
 
-  // 4. Spine contracts (5)
+  // 4. Spine contracts, including parser-recovery regressions (14)
   const spineSamples = [
     ['Moving south while braving high winds that reached 120 degrees, William Loftus led a small expedition.', [['subject', 'William Loftus'], ['predicate', 'led'], ['complement', 'a small expedition']], [['time', 'while'], ['relative', 'that']]],
     ['A plan that looks simple may fail when the conditions change.', [['subject', 'A plan'], ['predicate', 'may fail']], [['relative', 'that'], ['time', 'when']]],
@@ -160,7 +160,10 @@ async function checkEnglish() {
     ['The new governor was the calm, decisive, young Elena Navarro, who reformed the tax code.', [['subject', 'The new governor'], ['predicate', 'was'], ['complement', 'Elena Navarro']], [['relative', 'who']]],
     ['Although the captain stayed near the coast, he had neither the ships nor the supplies to cross the strait.', [['subject', 'he'], ['predicate', 'had'], ['complement', 'neither the ships nor the supplies']], [['contrast', 'Although']]],
     ['If the walls collapsed during the storm, they had to be rebuilt at the owner\u2019s expense.', [['subject', 'they'], ['predicate', 'had'], ['complement', 'to be rebuilt']], [['condition', 'If']]],
-    ['Since his chief role was mediation, he was also viewed as the voice of the city.', [['subject', 'he'], ['predicate', 'was'], ['predicate', 'viewed'], ['complement', 'as the voice']], [['cause', 'Since']]]
+    ['Since his chief role was mediation, he was also viewed as the voice of the city.', [['subject', 'he'], ['predicate', 'was'], ['predicate', 'viewed'], ['complement', 'as the voice']], [['cause', 'Since']]],
+    ['The term Mycenaean is derived from Mycenae, a remarkable fortified site first excavated by the amateur German archaeologist Heinrich Schliemann.', [['subject', 'The term Mycenaean'], ['predicate', 'is derived'], ['complement', 'from Mycenae']], []],
+    ['The free citizenry included peasants, soldiers, and artisans, and the lowest rung of the social ladder consisted of serfs and slaves.', [['subject', 'The free citizenry'], ['predicate', 'included'], ['complement', 'peasants, soldiers, and artisans'], ['subject', 'the lowest rung of the social ladder'], ['predicate', 'consisted'], ['complement', 'of serfs and slaves']], []],
+    ['Underlying them all is the clear message, as one commentator has observed, that “men will still come and go like the generations of leaves in the forest; that [man] will still be weak, and the gods strong and incalculable; that the quality of a man matters more than his achievement; that violence and recklessness will still lead to disaster, and that this will fall on the innocent as well as on the guilty.', [['complement', 'Underlying them all'], ['predicate', 'is'], ['subject', 'the clear message']], [['relative', 'that'], ['relative', 'that'], ['addition', 'and'], ['addition', 'and']]]
   ];
   const spineRes = spacyLite.analyze(model, spineSamples.map(s => s[0]));
   for (let i = 0; i < spineSamples.length; i++) {
@@ -168,6 +171,81 @@ async function checkEnglish() {
     const block = spineRes.blocks[i];
     assert.deepStrictEqual(block.core.map(c => [c.role, c.text]), expCore, `EN spine core [${i}]: ${text}`);
     assert.deepStrictEqual(block.signals.map(g => [g.kind, g.text]), expSig, `EN spine signals [${i}]: ${text}`);
+  }
+
+  const frames = require('./check-spine.json');
+  const blocks = spacyLite.analyze(model, frames.map(([text]) => text)).blocks;
+  frames.forEach(([text, ...expected], i) => {
+    assert.deepStrictEqual(blocks[i].core.map(c => c.text), expected, text);
+  });
+
+  // Changing tense or moving a clause must preserve the same subject and complement.
+  const noun = 'the lowest rung of the social ladder';
+  const tail = 'of serfs and slaves';
+  const list = 'The free citizenry included peasants, soldiers, and artisans, and ';
+  const cases = [];
+  for (const tense of ['consisted', 'consists', 'had consisted']) {
+    for (const lead of ['', 'The city grew. ', list, 'The king ruled, and ']) {
+      const subject = lead.endsWith('and ') ? noun : 'T' + noun.slice(1);
+      const text = lead + subject + ' ' + tense + ' ' + tail + '.';
+      cases.push({ text, lead, subject, tense });
+    }
+  }
+  const contexts = spacyLite.analyze(model, cases.map(c => c.text)).blocks;
+  cases.forEach(({ text, lead, subject, tense }, i) => {
+    const block = contexts[i];
+    assert.deepStrictEqual(block.core.filter(c => c.start >= lead.length).map(c => [c.role, c.text]),
+      [['subject', subject], ['predicate', tense], ['complement', tail]], text);
+    assert.deepStrictEqual(block.predicates.filter(c => c.start >= lead.length).map(c => [c.role, c.chain]),
+      tense.split(' ').map(() => ['main', tense]), text);
+    if (lead === list) {
+      assert.strictEqual(block.core[2].text, 'peasants, soldiers, and artisans');
+      assert.ok(block.groups.some(g => g.text.trim() === tense + ' ' + tail + '.'), text);
+    }
+  });
+  const roles = [
+    ['The lowest rung of the social ladder developed slowly.', 'developed', 'main'],
+    ['Historians found that ' + noun + ' consisted ' + tail + '.', 'consisted', 'subordinate'],
+    ['They left because ' + noun + ' consisted ' + tail + '.', 'consisted', 'subordinate'],
+    ['This vase painting of the seventh century B.C. shows two groups of hoplite warriors engaged in battle.', 'engaged', 'nonfinite'],
+    ['It was a time of brilliant achievement, much of it associated with the flowering of democracy in Athens.', 'associated', 'nonfinite'],
+    ['The rivalry led to the bitter warfare that ultimately devastated Greek society.', 'devastated', 'subordinate'],
+    ['Not all attended, however, and the number present at the meetings was limited.', 'attended', 'main'],
+    ['The guards found men and women and children injured in the fire.', 'injured', 'nonfinite'],
+    ['The free citizenry included peasants, soldiers and artisans and ' + noun + ' consisted ' + tail + '.', 'consisted', 'main'],
+    ['The report published last year caused a debate.', 'published', 'nonfinite'],
+    ['The committee elected by the workers.', 'elected', 'nonfinite'],
+    ['The documents had been carefully examined.', 'examined', 'main'],
+    ['The workers wanted to leave.', 'leave', 'nonfinite']
+  ];
+  for (const [text, word, role] of roles) {
+    const [block] = spacyLite.analyze(model, [text]).blocks;
+    const pred = block.predicates.find(c => c.text === word);
+    assert.strictEqual(pred?.role, role, text);
+    assert.strictEqual(block.core.some(c => c.role === 'predicate' && c.start <= pred.start && pred.end <= c.end), role === 'main', text);
+  }
+  console.log(JSON.stringify({ clauseContexts: cases.length, roleChecks: roles.length, status: 'passed' }));
+
+  // Check the group boundaries as well as the words selected for the spine.
+  assert.deepStrictEqual(spineRes.blocks.at(-2).groups.map(g => g.text.trim()), [
+    'The free citizenry', 'included peasants, soldiers, and artisans,',
+    'and the lowest rung of the social ladder', 'consisted of serfs and slaves.'
+  ]);
+  const [quote, outer] = spineSamples.at(-1);
+  const prefix = 'The writer offers several lessons. Readers still study them. ';
+  for (const end of ['', '”']) {
+    const [block] = spacyLite.analyze(model, [prefix + quote + end]).blocks;
+    assert.deepStrictEqual(block.core.filter(c => c.start >= prefix.length).map(c => [c.role, c.text]), outer);
+  }
+  const controls = [
+    ['They bought tables and chairs made of wood.', ['They', 'bought', 'tables and chairs']],
+    ['Teaching them is a pleasure.', ['Teaching them', 'is', 'a pleasure']],
+    ['The cause of this destruction has been vigorously debated.', ['The cause of this destruction', 'has been', 'debated']],
+    ['The team recruited teachers, writers, and artists, and the rest of the group consisted of students.',
+      ['The team', 'recruited', 'teachers, writers, and artists', 'the rest of the group', 'consisted', 'of students']]
+  ];
+  for (const [text, core] of controls) {
+    assert.deepStrictEqual(spacyLite.analyze(model, [text]).blocks[0].core.map(c => c.text), core, text);
   }
 
   const runMs = Math.round(performance.now() - t1);
@@ -185,7 +263,8 @@ async function checkEnglish() {
     segmentation: segmentation.length,
     reading: readingSamples.length,
     spine: spineSamples.length,
-    total_tests: samples.length + segmentation.length + readingSamples.length + spineSamples.length,
+    frameCases: frames.length,
+    total_tests: samples.length + segmentation.length + readingSamples.length + spineSamples.length + frames.length,
     load_ms: loadMs,
     suite_ms: runMs,
     chapter_5k_ms: benchMs,

@@ -14,7 +14,7 @@ const __spacyLiteFactory = function () {
  * Zero external dependencies. Runs on Node.js, Electron (Obsidian Desktop), and WebView.
  */
 
-const VERSIONS = { en: 'spacy-en-sm-3.8.0-r7', es: 'spacy-es-sm-3.8.0-r3' };
+const VERSIONS = { en: 'spacy-en-sm-3.8.0-r14', es: 'spacy-es-sm-3.8.0-r3' };
 const COMPACT_WORDS = 8;
 const MIN_MODIFIER_WORDS = 3;
 const ERA_ABBREVIATIONS = new Set(['B.C.', 'A.D.', 'B.C.E.', 'C.E.']);
@@ -2946,9 +2946,17 @@ function subtreeTokens(doc, tok) {
 /* Reading Analysis (Exact port of plugin/analyzer.py)                        */
 /* -------------------------------------------------------------------------- */
 
-function readingCuts(doc, chains, language = 'en') {
+function readingCuts(doc, chains, language = 'en', coordination = new Map()) {
   const { text, tokens, sents } = doc;
   const cuts = new Set([0, text.length]);
+  // The raw noun subtree can cross a recovered clause boundary. Preserve
+  // the object list and cut at the coordinator and the new predicate.
+  for (const { subject } of coordination.values()) {
+    const cc = tokens[subject.leftEdge - 1];
+    cuts.add(cc.idx);
+    const predicateStart = subject.rightEdge + 1;
+    if (predicateStart - subject.leftEdge >= MIN_MODIFIER_WORDS) cuts.add(tokens[predicateStart].idx);
+  }
   const words = new Int32Array(text.length + 1);
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
@@ -3469,7 +3477,7 @@ function extractAtomicNP(doc, head, language, pDepth, opts = {}) {
     }
   }
 
-  if (prepTok && pobj && !pobj.children.some(gc => OF_CLAUSE_DEPS.has(gc.dep.split(':')[0]))) {
+  if (prepTok && pobj && ((language === "en" && EN_UNIT.test(head.lower)) || !pobj.children.some(gc => OF_CLAUSE_DEPS.has(gc.dep.split(':')[0])))) {
     const pobjChain = collectConjChain(doc, pobj, pDepth, excludeDeps);
     if (pobjChain.length === 1) {
       const pSpan = extractTightNP(doc, pobj, language, pDepth, maxOfPobj, excludeDeps);
@@ -3505,7 +3513,8 @@ function extractCoordinatedNP(doc, head, language, pDepth, opts = {}) {
   const s0 = extractAtomicNP(doc, head, language, pDepth, { maxBase, allowOf, maxOfPobj, maxTotalOf, excludeDeps });
   if (!s0.indices.length) return { indices: [], start: -1, end: -1, admittedAll: false };
 
-  const chain = collectConjChain(doc, head, pDepth, excludeDeps);
+  let chain = collectConjChain(doc, head, pDepth, excludeDeps);
+  if (opts.stopBefore != null) chain = chain.filter(t => t.i < opts.stopBefore);
 
   // Invariant C2: skip comma-wrapped disjunctive gloss ", or X,"
   if (chain.length === 2) {
@@ -3574,7 +3583,183 @@ function extractCoordinatedNP(doc, head, language, pDepth, opts = {}) {
 const ES_COPULAR_EXCLUDE = new Set(['nsubj', 'nsubj:pass', 'csubj', 'cop', 'aux', 'advcl', 'obl', 'cc', 'conj', 'punct']);
 const EN_COMP_PREPS = new Set(['on', 'upon', 'to', 'in', 'into', 'of', 'for', 'from', 'with', 'about', 'at', 'as']);
 
-function extractCore(doc, mainEntries, spanFn, language = 'en') {
+// Common prepositional frames rank arguments above nearby adjuncts. The lite
+// parser exposes surface forms only, so both engines use the same inflections.
+const EN_FRAMES = new Map();
+for (const [forms, preps] of [
+  ['consist consists consisted consisting', 'of in'],
+  ['depend depends depended depending rely relies relied relying insist insists insisted insisting count counts counted counting', 'on upon'],
+  ['agree agrees agreed agreeing', 'on upon with to'],
+  ['object objects objected objecting refer refers referred referring lead leads led leading belong belongs belonged belonging contribute contributes contributed contributing', 'to'],
+  ['suffer suffers suffered suffering prevent prevents prevented preventing derive derives derived deriving learn learns learned learnt learning protect protects protected protecting', 'from'],
+  ['accuse accuses accused accusing deprive deprives deprived depriving remind reminds reminded reminding convince convinces convinced convincing', 'of'],
+  ['place places placed placing put puts putting', 'on in at into under'],
+  ['turn turns turned turning transform transforms transformed transforming convert converts converted converting', 'into'],
+  ['look looks looked looking', 'after for at'],
+  ['base bases based basing focus focuses focused focusing concentrate concentrates concentrated concentrating', 'on'],
+  ['last lasts lasted lasting account accounts accounted accounting', 'for'],
+  ['deal deals dealt dealing cope copes coped coping', 'with'],
+]) {
+  for (const form of forms.split(' ')) EN_FRAMES.set(form, preps.split(' '));
+}
+const EN_UNIT = /^(?:numbers?|amounts?|groups?|collections?|sets?|series|pairs?|pieces?|parts?|portions?|slices?|bowls?|cups?|glasses|glass|bottles?|boxes|box|kinds?|types?|sources?|variety|varieties|majority|minority|lots?|dozens?|hundreds?|thousands?|millions?|billions?|half|most|many|some|all|each|one|two|three|few|several|much|rest|plenty|range|percent)$/;
+const EN_TIME = /^(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|january|february|march|april|may|june|july|august|september|october|november|december|noon|midnight|dawn|dusk|century|centuries|decades?|years?|months?|weeks?|days?|hours?|minutes?|seconds?|mornings?|evenings?|nights?)$/;
+const EN_BE = /^(?:am|is|are|was|were|be|been|being|'s|'re|'m)$/;
+
+function timePhrase(prep, obj) {
+  return ['at', 'in', 'on', 'for', 'from', 'after'].includes(prep.lower) &&
+    (EN_TIME.test(obj.lower) || (/^\d{3,4}$/.test(obj.text) && prep.lower !== 'for'));
+}
+
+// Only recover a displaced attachment through an intervening time or manner
+// phrase. Never descend into the noun of an already selected argument.
+function selectPrep(verb, hasObject, depth) {
+  const frame = EN_FRAMES.get(verb.lower) || [];
+  const inverted = verb.children.some(c => c.dep === 'nsubj' && c.i > verb.i);
+  const candidates = [];
+  for (const p of verb.children) {
+    if (p.dep !== 'prep' && !(p.dep === 'dative' && p.pos === 'ADP')) continue;
+    if (depth[p.i] !== depth[verb.i] || (p.i < verb.i && !inverted)) continue;
+    const obj = p.children.find(t => ['pobj', 'pcomp'].includes(t.dep));
+    if (!obj) continue;
+    const temporal = timePhrase(p, obj);
+    if (p.lower === 'as' && verb.children.some(c => c.dep === 'advcl' && c.i > obj.i &&
+        !c.children.some(t => t.dep === 'mark'))) continue;
+    const governed = frame.includes(p.lower) || p.dep === 'dative';
+    if (!governed && p.i > verb.i && (temporal || obj.dep === 'pcomp')) {
+      const nested = obj.children.find(t => t.dep === 'prep' && frame.includes(t.lower) &&
+        t.i > obj.i && t.i <= obj.i + 2 && depth[t.i] === depth[verb.i] &&
+        t.children.some(c => c.dep === 'pobj' || c.dep === 'pcomp'));
+      if (nested) candidates.push([2, nested]);
+    }
+    if (temporal && !(governed && obj.children.some(t => t.dep === 'det')) && !EN_BE.test(verb.lower) && !/^last(?:s|ed|ing)?$/.test(verb.lower)) continue;
+    if (governed) candidates.push([3, p]);
+    else if (!hasObject && EN_COMP_PREPS.has(p.lower) && p.i <= verb.i + 2 && obj.dep === 'pobj') {
+      candidates.push([p.i < verb.i ? 0 : 1, p]);
+    }
+  }
+  return candidates.sort((a, b) => b[0] - a[0])[0]?.[1];
+}
+
+// In lists with parallel modifiers, the parser may attach the next nominal
+// to the verb. Demand an overt list and keep distinguishing modifiers, not
+// parenthetical glosses. Reject any unaccounted words between list items.
+function parallelObjects(doc, verb, head, depth) {
+  const { tokens } = doc;
+  const chain = collectConjChain(doc, head, depth);
+  for (const c of verb.children) {
+    if (c.dep === 'conj' && c.i > head.i && depth[c.i] === depth[head.i] && ['NOUN', 'PROPN'].includes(c.pos)) {
+      chain.push(...collectConjChain(doc, c, depth));
+    }
+  }
+  if (chain.length < 2 || chain.length > 4 || chain[0] !== head) return null;
+  const out = [];
+  let prev, linked = false, modifiers = 0;
+  for (const item of chain) {
+    const base = extractTightNP(doc, item, 'en', depth);
+    if (!base.indices.length) return null;
+    if (prev != null) {
+      const gap = tokens.slice(prev + 1, base.start).filter(t => depth[t.i] === depth[head.i] && !t.isSpace);
+      if (!gap.length || gap.some(t => t.text !== ',' && t.dep !== 'cc')) return null;
+      for (const t of gap) if (t.dep === 'cc') { out.push(t.i); linked = true; }
+    }
+    out.push(...base.indices);
+    prev = base.end;
+    const p = item.children.find(c => c.dep === 'prep' && ['with', 'without'].includes(c.lower) && c.i === prev + 1);
+    const obj = p?.children.find(t => t.dep === 'pobj');
+    if (obj) {
+      const np = extractTightNP(doc, obj, 'en', depth);
+      if (np.start !== p.i + 1) return null;
+      out.push(p.i, ...np.indices);
+      prev = np.end;
+      modifiers++;
+    }
+  }
+  return linked && modifiers >= 2 && out.length <= 18 ? out : null;
+}
+
+function prepObject(doc, verb, p, depth, level) {
+  const obj = p.children.find(t => t.dep === 'pobj' || t.dep === 'pcomp');
+  if (!obj || depth[obj.i] !== depth[p.i] || obj.i <= p.i) return [];
+  if (obj.dep === 'pcomp') {
+    const out = clauseObject(doc, obj, depth, level + 1);
+    // An enumerated gerund can attach to the governing verb as an adjunct.
+    // Require parallel object-taking gerunds and an overt final coordinator.
+    if (obj.tag === 'VBG' && obj.children.some(t => t.dep === 'dobj') && out.length) {
+      const last = Math.max(...out);
+      const next = verb.children.find(t => t.dep === 'advcl' && t.tag === 'VBG' &&
+        t.i === last + 2 && doc.tokens[last + 1].text === ',' &&
+        t.children.some(c => c.dep === 'dobj') && t.children.some(c => c.dep === 'cc') &&
+        t.children.some(c => c.dep === 'conj' && c.tag === 'VBG' && c.children.some(x => x.dep === 'dobj')));
+      if (next) out.push(...clauseObject(doc, next, depth, level + 1));
+    }
+    return out;
+  }
+  const list = parallelObjects(doc, verb, obj, depth);
+  if (list) return list;
+  const np = extractCoordinatedNP(doc, obj, 'en', depth, {
+    maxBase: 7, maxTotalOf: 10, maxTotal: 12, maxItems: 4, allowOf: EN_UNIT.test(obj.lower)
+  });
+  // A nominally tagged gerund may still govern a direct object.
+  const last = doc.tokens[np.end];
+  const object = last?.lower.endsWith('ing') && last.children.find(t => t.dep === 'dobj' && t.i > last.i);
+  if (object) np.indices.push(...extractCoordinatedNP(doc, object, 'en', depth).indices);
+  return np.indices;
+}
+
+function prepComplement(doc, verb, hasObject, depth, level = 0) {
+  const p = selectPrep(verb, hasObject, depth);
+  if (!p) return [];
+  const indices = prepObject(doc, verb, p, depth, level);
+  if (!indices.length) return [];
+  const out = [p.i, ...indices];
+  for (const c of p.children) {
+    if (c.dep === 'neg') out.push(c.i);
+    if (c.dep !== 'conj' || c.pos !== 'ADP' || depth[c.i] !== depth[p.i]) continue;
+    const cc = p.children.find(t => t.dep === 'cc' && t.i > p.i && t.i < c.i);
+    const rest = prepObject(doc, verb, c, depth, level);
+    if (!cc || !rest.length) continue;
+    out.push(cc.i, c.i, ...rest);
+    const pre = p.children.find(t => t.dep === 'preconj' || (t.dep === 'advmod' && t.lower === 'both'));
+    if (pre) out.push(pre.i);
+  }
+  return out;
+}
+
+// Follow only selected argument edges. A finite embedded verb remains
+// subordinate even when its text belongs to a preposition's complement.
+function clauseObject(doc, head, depth, level = 0) {
+  if (level > 5) return [];
+  const out = [head.i];
+  let hasObject = false;
+  for (const c of head.children) {
+    if (depth[c.i] !== depth[head.i]) continue;
+    if (['aux', 'auxpass', 'mark', 'prt', 'neg'].includes(c.dep) ||
+        (head.dep === 'pcomp' && c.dep === 'advmod' && c.i === head.i + 1)) out.push(c.i);
+    else if (['dobj', 'attr', 'nsubj', 'nsubjpass', 'oprd'].includes(c.dep) || (c.dep === 'dative' && c.pos !== 'ADP')) {
+      out.push(...extractCoordinatedNP(doc, c, 'en', depth).indices);
+      if (!c.dep.startsWith('nsubj')) hasObject = true;
+    } else if (c.dep === 'acomp' || c.dep === 'xcomp' || smallClause(c)) {
+      out.push(...clauseObject(doc, c, depth, level + 1));
+      hasObject = true;
+    } else if (c.dep === 'conj' && ['VB', 'VBG', 'VBN', 'JJ'].includes(c.tag) &&
+        !c.children.some(t => ['nsubj', 'nsubjpass', 'mark'].includes(t.dep)) && !finiteHead(c)) {
+      const cc = head.children.find(t => t.dep === 'cc' && t.i > head.i && t.i < c.i);
+      const rest = clauseObject(doc, c, depth, level + 1);
+      if (cc && rest.length) out.push(cc.i, ...rest);
+    }
+  }
+  if (level < 5 && (head.dep === 'pcomp' || EN_FRAMES.has(head.lower) || head.children.some(t => t.dep === 'dative'))) out.push(...prepComplement(doc, head, hasObject, depth, level));
+  return out;
+}
+
+function smallClause(c) {
+  return c.dep === 'ccomp' && (c.tag === 'VB' || c.pos === 'ADJ') &&
+    c.children.some(t => t.dep === 'nsubj' && t.i < c.i) &&
+    !c.children.some(t => ['mark', 'aux', 'auxpass', 'cop'].includes(t.dep));
+}
+
+function extractCore(doc, mainEntries, spanFn, language = 'en', coordination = new Map()) {
   const { tokens } = doc;
   const pDepth = computeParenDepth(tokens);
   const roleByIndex = new Map();
@@ -3625,49 +3810,60 @@ function extractCore(doc, mainEntries, spanFn, language = 'en') {
         }
       }
     } else {
-      for (const child of verbToken.children) {
-        if (child.dep === 'nsubj' || child.dep === 'nsubjpass' || child.dep === 'csubj' || child.dep === 'expl') {
-          assign(extractCoordinatedNP(doc, child, 'en', pDepth).indices, 'subject');
+      const split = coordination.get(verbToken.i);
+      const subjects = split ? [split.subject] : verbToken.children.filter(c =>
+        ['nsubj', 'nsubjpass', 'csubj', 'expl'].includes(c.dep));
+      // In inversion a parser may attach the subject as a compound of the
+      // bare verb. Require a complete nominal between the auxiliary and verb.
+      if (!subjects.length && verbToken.dep === 'ROOT' && verbToken.tag === 'VB') {
+        const aux = verbToken.children.find(c => c.dep === 'aux' && c.i < verbToken.i);
+        const gap = aux && tokens.slice(aux.i + 1, verbToken.i);
+        if (gap?.[0]?.dep === 'det' && gap.at(-1).dep === 'compound' &&
+            gap.at(-1).pos === 'NOUN' && gap.every(t => ['det', 'amod', 'compound'].includes(t.dep))) {
+          assign(gap.map(t => t.i), 'subject');
         }
       }
-      let hasComp = false;
+      const attr = verbToken.children.find(c => c.dep === 'attr' && c.i > verbToken.i);
+      // A definite noun introducing a content clause can be the postposed
+      // subject of a fronted participle. Keep ordinary gerund subjects intact.
+      const front = subjects.find(c => c.dep === 'csubj' && c.tag === 'VBG' &&
+        c.leftEdge === verbToken.sentStartIdx && c.children.some(t => t.dep === 'dobj'));
+      const inverted = front && attr && ['is', 'are', 'was', 'were'].includes(verbToken.lower) &&
+        attr.children.some(t => t.dep === 'det' && t.lower === 'the') &&
+        tokens.slice(attr.i + 1, doc.sents.find(s => s.start === verbToken.sentStartIdx).end).some(t => t.lower === 'that' && t.dep === 'mark');
+      for (const child of subjects) {
+        const indices = child.dep === 'csubj'
+          ? subtreeTokens(doc, child).filter(t => !t.isPunct && !t.isSpace).map(t => t.i)
+          : extractCoordinatedNP(doc, child, 'en', pDepth).indices;
+        assign(indices, inverted && child === front ? 'complement' : 'subject');
+      }
+      if (clauseHead !== verbToken && clauseHead.dep === 'ROOT') {
+        assign(extractCoordinatedNP(doc, clauseHead, 'en', pDepth).indices, 'subject');
+      }
+      const objects = new Map();
       for (const child of verbToken.children) {
-        if (child.dep === 'dobj' || child.dep === 'attr' || child.dep === 'acomp' || child.dep === 'oprd') {
-          assign(extractCoordinatedNP(doc, child, 'en', pDepth).indices, 'complement');
+        if (['dobj', 'attr', 'acomp', 'oprd'].includes(child.dep) ||
+            (child.dep === 'dative' && child.pos !== 'ADP')) objects.set(child, undefined);
+        if (child.dep === 'advmod' && child.lower === 'longer') {
+          const neg = child.children.find(t => t.dep === 'neg' && t.lower === 'no');
+          if (neg) assign([neg.i, child.i], 'predicate');
+        }
+      }
+      for (const { first, object, subject } of coordination.values()) {
+        if (first === verbToken) objects.set(object, subject.i);
+      }
+      let hasComp = objects.size > 0;
+      for (const [child, stopBefore] of objects) {
+        const np = extractCoordinatedNP(doc, child, 'en', pDepth, { stopBefore });
+        assign(np.indices, inverted && child === attr ? 'subject' : 'complement');
+      }
+      for (const child of verbToken.children) {
+        if (child.i > verbToken.i && (child.dep === 'xcomp' || smallClause(child))) {
+          assign(clauseObject(doc, child, pDepth), 'complement');
           hasComp = true;
         }
       }
-      for (const child of verbToken.children) {
-        if (child.dep === 'xcomp' && (!hasComp || child.i > verbToken.i)) {
-          const sub = new Set([child.i]);
-          for (const gc of child.children) {
-            if ((gc.dep === 'aux' || gc.dep === 'auxpass' || gc.dep === 'mark' || gc.dep === 'prt' || gc.dep === 'neg') && gc.i <= child.i + 1) {
-              sub.add(gc.i);
-            } else if (gc.dep === 'dobj' || gc.dep === 'attr' || gc.dep === 'acomp') {
-              const objSpan = extractCoordinatedNP(doc, gc, 'en', pDepth, { maxBase: 4, maxTotal: 5 });
-              if (objSpan.indices.length && isBridge(tokens, child.i, objSpan.start)) {
-                for (const x of objSpan.indices) sub.add(x);
-              }
-            }
-          }
-          if (orthoWords(tokens, sub) <= 6) { assign(sub, 'complement'); hasComp = true; }
-          break;
-        }
-      }
-      if (!hasComp) {
-        for (const child of verbToken.children) {
-          if (child.dep === 'prep' && child.i <= verbToken.i + 2 && EN_COMP_PREPS.has(child.lower)) {
-            const pobjs = child.children.filter(gc => gc.dep === 'pobj');
-            if (pobjs.length === 1) {
-              const psp = extractCoordinatedNP(doc, pobjs[0], 'en', pDepth, { maxBase: 3, allowOf: false, maxTotal: 5, maxItems: 2 });
-              if (psp.indices.length && isBridge(tokens, child.i, psp.start)) {
-                assign([child.i, ...psp.indices], 'complement');
-                break;
-              }
-            }
-          }
-        }
-      }
+      assign(prepComplement(doc, verbToken, hasComp, pDepth), 'complement');
     }
   }
   return mergeTokenRuns(doc, roleByIndex, spanFn);
@@ -3785,11 +3981,121 @@ function extractSignals(doc, spanFn, language = 'en') {
   return signals.sort((a, b) => a.start - b.start);
 }
 
+// English regular past and participle forms coincide. A clause with its own
+// active subject can resolve a VBN tag, but a noun modifier cannot do so.
+function finiteHead(tok, restoredSubject = null) {
+  if (!['VERB', 'AUX'].includes(tok.pos) || ['aux', 'auxpass'].includes(tok.dep)) return false;
+  const auxiliaries = tok.children.filter(c => c.dep === 'aux' || c.dep === 'auxpass');
+  const inflected = t => morphHas(t, 'VerbForm', 'Fin') || t.tag === 'MD';
+  if (auxiliaries.some(t => t.tag === 'TO')) return false;
+  if (inflected(tok) || auxiliaries.some(inflected)) return true;
+  if (tok.dep === 'ROOT' && tok.tag === 'VB') return true;
+  if (tok.tag !== 'VBN' || !tok.lower.endsWith('ed') || auxiliaries.length ||
+      tok.children.some(c => c.dep === 'agent' || c.dep === 'nsubjpass')) return false;
+  if (restoredSubject) return restoredSubject.i < tok.i;
+  if (!['ROOT', 'conj', 'ccomp', 'advcl', 'relcl'].includes(tok.dep)) return false;
+  // A bare participial adjunct may be parsed with its own nominal subject.
+  // Require a subordinator or relative word before overriding its morphology.
+  const marked = tok.children.some(c => c.dep === 'mark');
+  if (tok.dep === 'ROOT' && marked) return false;
+  if ((tok.dep === 'ccomp' || tok.dep === 'advcl') && !marked) return false;
+  if (tok.dep === 'relcl' && !tok.children.some(c => c.tag.startsWith('W'))) return false;
+  return tok.children.some(c => (c.dep === 'nsubj' || c.dep === 'csubj') && c.i < tok.i);
+}
+
 function recoveredFiniteRoles(doc) {
   const recovered = new Map();
-  const { tokens } = doc;
-  for (let i = 0; i < tokens.length; i++) {
-    const head = tokens[i];
+  const { tokens, sents } = doc;
+  const hasSubject = tok => tok.children.some(c => c.dep === 'nsubj' || c.dep === 'nsubjpass' || c.dep === 'nsubj:pass' || c.dep === 'csubj');
+
+  const coordination = new Map();
+  const closing = new Map([['“', '”'], ['«', '»'], ['‘', '’'], ['"', '"']]);
+  for (const sent of sents) {
+    const parts = tokens.slice(sent.start, sent.end);
+    // Two adjacent, independently tagged third-person verbs and a shared
+    // subject distinguish this pattern from an ordinary plural object list.
+    for (const second of parts) {
+      if (second.tag !== 'VBZ' || !['ROOT', 'conj'].includes(second.dep) || second.i < sent.start + 2) continue;
+      const first = tokens[second.i - 2];
+      if (tokens[first.i + 1].text !== ',' || first.tag !== 'VBZ' || !hasSubject(first) || hasSubject(second)) continue;
+      if (!(first.dep === 'parataxis' && first.head === second.i && second.dep === 'ROOT') &&
+          !(second.head === first.i && first.dep === 'ROOT')) continue;
+      const cc = tokens[second.i + 1]?.text === ',' ? tokens[second.i + 2] : tokens[second.i + 1];
+      if (cc?.dep !== 'cc' || cc.head !== second.i) continue;
+      const final = tokens[cc.i + 1];
+      if (final?.dep !== 'conj' || final.head !== second.i || !['VBZ', 'NNS'].includes(final.tag)) continue;
+      if (final.tag === 'NNS' && final.children.some(t => !t.isPunct)) continue;
+      recovered.set(first.i, 'main');
+      recovered.set(final.i, 'main');
+    }
+    // Repair only arcs that point into quoted content. Ordinary reported
+    // speech and introductory subordinate clauses keep their parser roles.
+    for (const open of parts) {
+      const close = closing.get(open.text);
+      if (!close || open.i === sent.start || tokens[open.i - 1].lower !== 'that') continue;
+      const end = parts.find(t => t.i > open.i && t.text === close)?.i ?? sent.end;
+      const outer = parts.find(t => t.i < open.i && t.dep === 'ccomp' &&
+        t.head > open.i && t.head < end && finiteHead(t) && hasSubject(t) &&
+        !t.children.some(c => c.dep === 'mark'));
+      if (outer) recovered.set(outer.i, 'main');
+      if (!outer && !parts.some(t => t.i < open.i && t.dep === 'ROOT' && finiteHead(t))) continue;
+      for (const inner of tokens.slice(open.i + 1, end)) {
+        if (finiteHead(inner)) recovered.set(inner.i, 'subordinate');
+      }
+    }
+
+    // A clause subject can be attached as the last noun in an object list.
+    // Split the noun chain before applying its size budget, and use the
+    // same boundary for the second subject and the first verb's object.
+    for (const verb of parts) {
+      if (recovered.has(verb.i) || verb.children.some(c => c.dep === 'mark' || c.dep === 'agent')) continue;
+      const reduced = verb.dep === 'acl' && verb.tag === 'VBN';
+      if (!reduced && verb.dep !== 'ccomp') continue;
+      const first = reduced ? tokens[tokens[verb.head].head] : tokens[verb.head];
+      if (first.dep !== 'ROOT' || !finiteHead(first)) continue;
+
+      // The parser can attach the subject to the object list, the list to
+      // the second verb, or just the second verb to the first as a ccomp.
+      const firstObject = first.children.find(c => c.dep === 'dobj');
+      const parsedSubject = verb.children.find(c => c.dep === 'nsubj');
+      const object = firstObject || parsedSubject;
+      if (!object || first.i >= object.i || object.i >= verb.i ||
+          (reduced && verb.head !== object.i)) continue;
+      const gap = tokens.slice(object.i + 1, verb.i);
+      const cc = gap.findLast(t => t.dep === 'cc');
+      if (!cc || !gap.some(t => t.dep === 'cc' && t.i < cc.i)) continue;
+      const subject = firstObject && parsedSubject ? parsedSubject :
+        gap.find(t => t.i > cc.i && t.dep === 'conj' && COORD_POS.has(t.pos));
+      if (!subject || subject.leftEdge !== cc.i + 1 || subject.rightEdge >= verb.i) continue;
+      // Repeated conjunctions alone can simply enumerate nouns modified
+      // by one participle. Require independent evidence for a new clause.
+      if (reduced && tokens[cc.i - 1].text !== ',' &&
+          !(gap.some(t => t.i < cc.i && t.text === ',') && tokens[cc.i + 1].dep === 'det')) continue;
+      if (subject !== parsedSubject) {
+        let root = subject;
+        while (root.dep === 'conj') root = tokens[root.head];
+        if (root !== object) continue;
+      }
+      if (!finiteHead(verb, subject)) continue;
+      const intervening = tokens.slice(subject.rightEdge + 1, verb.i);
+      if (intervening.some(t => t.head !== verb.i || !['aux', 'auxpass', 'neg', 'advmod'].includes(t.dep))) continue;
+      coordination.set(verb.i, { first, object, subject });
+      recovered.set(verb.i, 'main');
+    }
+  }
+
+  // A nominal ROOT followed by a finite passive relative clause is often the
+  // model's analysis of an ordinary copular/passive main clause.
+  for (const tok of tokens) {
+    if (tok.dep !== 'relcl' || !finiteHead(tok) || tok.head < 0) continue;
+    const root = tokens[tok.head];
+    if (root?.dep !== 'ROOT' || !tok.children.some(c => c.dep === 'nsubjpass' || c.dep === 'nsubj:pass')) continue;
+    if (!tok.children.some(c => c.dep === 'mark' || c.tag.startsWith('W'))) recovered.set(tok.i, 'main');
+  }
+
+  // Preserve the existing gerund-clause recovery for coordinated participles
+  // such as “mixing sand and water produced mud”.
+  for (const head of tokens) {
     if (head.tag !== 'VBG' || (head.dep !== 'ROOT' && head.dep !== 'ccomp')) continue;
     const parts = subtreeTokens(doc, head);
     if (parts.some(t => morphHas(t, 'VerbForm', 'Fin') || t.tag === 'MD')) continue;
@@ -3799,11 +4105,10 @@ function recoveredFiniteRoles(doc) {
       t.children.some(c => c.dep === 'npadvmod' && head.i < c.i && c.i < t.i) &&
       !t.children.some(c => c.dep === 'aux' || c.dep === 'auxpass')
     );
-    if (candidates.length === 1) {
-      recovered.set(candidates[0].i, head.dep === 'ROOT' ? 'main' : 'subordinate');
-    }
+    if (candidates.length === 1) recovered.set(candidates[0].i, head.dep === 'ROOT' ? 'main' : 'subordinate');
   }
-  return recovered;
+
+  return { recovered, coordination };
 }
 
 function spanishInput(text) {
@@ -3939,28 +4244,23 @@ function buildEnglishBlock(item) {
   const verbs = [];
   const chains = [];
   const mainEntries = [];
-  const recovered = recoveredFiniteRoles(doc);
+  const { recovered, coordination } = recoveredFiniteRoles(doc);
 
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
-    if ((token.pos !== 'VERB' && token.pos !== 'AUX') || token.dep === 'aux' || token.dep === 'auxpass') continue;
+    if ((!recovered.has(token.i) && token.pos !== 'VERB' && token.pos !== 'AUX') ||
+        token.dep === 'aux' || token.dep === 'auxpass') continue;
     const chain = [token, ...token.children.filter(c =>
       c.dep === 'aux' || c.dep === 'auxpass' || c.dep === 'prt' || c.dep === 'neg'
     )].sort((a, b) => a.i - b.i);
 
-    let finite = chain.some(t => morphHas(t, 'VerbForm', 'Fin') || t.tag === 'MD');
-    let ancestor = token;
-    while (!finite && ancestor.dep === 'conj') {
-      ancestor = tokens[ancestor.head];
-      finite = morphHas(ancestor, 'VerbForm', 'Fin') || ancestor.tag === 'MD' ||
-        ancestor.children.some(c => (c.dep === 'aux' || c.dep === 'auxpass') && (morphHas(c, 'VerbForm', 'Fin') || c.tag === 'MD'));
-    }
-    const infinitive = chain.some(t => t.tag === 'TO');
-    if (infinitive) finite = false;
-    if (token.dep === 'ROOT' && token.tag === 'VB' && !infinitive) finite = true;
-
     let head = token;
-    while (head.dep === 'conj') head = tokens[head.head];
+    let finite = finiteHead(token, coordination.get(token.i)?.subject);
+    while (head.dep === 'conj') {
+      head = tokens[head.head];
+      if (!finite) finite = finiteHead(head, coordination.get(head.i)?.subject);
+    }
+    if (chain.some(t => t.tag === 'TO')) finite = false;
     let role = finite ? (head.dep === 'ROOT' ? 'main' : 'subordinate') : 'nonfinite';
     if (finite && head.dep === 'ccomp' && head.leftEdge === head.sentStartIdx) {
       const ch = head.children;
@@ -3972,17 +4272,21 @@ function buildEnglishBlock(item) {
       }
     }
     if (recovered.has(token.i)) role = recovered.get(token.i);
+    else if (finite && recovered.has(head.i)) role = recovered.get(head.i);
 
     const explanation = chain.map(t => t.text).join(' ');
     chains.push([chain[0].idx, chain[chain.length - 1].endIdx]);
-    if (role === 'main') mainEntries.push([token, token, chain]);
+    if (role === 'main') {
+      const clauseHead = token.dep === 'relcl' && tokens[token.head]?.dep === 'ROOT' ? tokens[token.head] : token;
+      mainEntries.push([clauseHead, token, chain]);
+    }
     for (const part of chain) {
       verbs.push(span(part.idx, part.endIdx, { role, chain: explanation }));
     }
   }
 
   const sentences = sents.map(s => span(s.startChar, s.endChar));
-  const boundaries = readingCuts(doc, chains, 'en');
+  const boundaries = readingCuts(doc, chains, 'en', coordination);
   const chunks = [];
   let start = 0;
   for (let i = 1; i < boundaries.length; i++) {
@@ -3996,7 +4300,7 @@ function buildEnglishBlock(item) {
     chunks[chunks.length - 1] = span(chunks[chunks.length - 1].start, text.length);
   }
 
-  const core = extractCore(doc, mainEntries, span, 'en');
+  const core = extractCore(doc, mainEntries, span, 'en', coordination);
   const signals = extractSignals(doc, span, 'en');
   return {
     groups: chunks,
@@ -4157,7 +4461,7 @@ const spacyLite = __spacyLiteFactory();
 // === END SPACY-LITE ===
 
 const TYPE = 'english-reading-assistant';
-const VERSION = 'spacy-en-sm-3.8.0-r7';
+const VERSION = 'spacy-en-sm-3.8.0-r14';
 const VERSIONS = { en: VERSION, es: 'spacy-es-sm-3.8.0-r3' };
 const CLOUD_VERSIONS = { en: 'cloud-en-r1', es: 'cloud-es-r1' };
 const PACK_RELEASE_BASE = 'https://github.com/Schemingboy/obsidian-english-reading-assistant/releases/download/models-v1';
@@ -4185,7 +4489,7 @@ const LENSES = [
 const ROLES = { main: '主干谓语', subordinate: '从句谓语', nonfinite: '非谓语' };
 const CORE_ROLES = { subject: '主语', predicate: '谓语', complement: '宾／表' };
 const SIGNAL_LABELS = { contrast: '转折', cause: '因果', condition: '条件', time: '时间', relative: '从句', addition: '并列' };
-const SKIP = 'code,pre,script,style,math,.math,.internal-embed,.frontmatter,.metadata-container,button,svg';
+const SKIP = 'code,pre,script,style,math,.math,.internal-embed,.frontmatter,.metadata-container,button,svg,.footnote-link';
 
 const EN_STOP = new Set(['the', 'and', 'of', 'to', 'in', 'that', 'is', 'was', 'for', 'with', 'as', 'are', 'from', 'this', 'which', 'they', 'were', 'their', 'have', 'been', 'would', 'could', 'when', 'while', 'although', 'because']);
 const ES_STOP = new Set(['el', 'la', 'los', 'las', 'que', 'de', 'del', 'en', 'por', 'para', 'con', 'una', 'uno', 'pero', 'como', 'más', 'también', 'cuando', 'aunque', 'porque', 'está', 'son', 'fue', 'había', 'sus', 'entre', 'sobre', 'hacia', 'donde', 'quien']);
@@ -4607,27 +4911,57 @@ function decorate(el, block, blockId) {
         pos = stop;
         continue;
       }
-      const mark = el.ownerDocument.createElement('span');
-      mark.className = 'era-mark';
-      mark.textContent = text;
-      mark.dataset.sentence = segment.sentence;
-      if (segment.group >= 0) mark.dataset.group = String(segment.group);
-      if (hasGroupStart) mark.dataset.groupStart = 'true';
       const tips = [];
-      if (segment.pred) {
-        mark.dataset.role = segment.pred.role;
-        tips.push(`${ROLES[segment.pred.role]} · ${segment.pred.chain}`);
+      if (segment.pred) tips.push(`${ROLES[segment.pred.role]} · ${segment.pred.chain}`);
+      if (segment.core && !segment.pred) tips.push(`主干${CORE_ROLES[segment.core.role]}`);
+      if (segment.signal) tips.push(`${SIGNAL_LABELS[segment.signal.kind]} · ${segment.signal.text}`);
+      const appendMark = value => {
+        if (!value) return;
+        const mark = el.ownerDocument.createElement('span');
+        mark.className = 'era-mark';
+        mark.textContent = value;
+        mark.dataset.sentence = segment.sentence;
+        if (segment.group >= 0) mark.dataset.group = String(segment.group);
+        if (groupStartPending) {
+          mark.dataset.groupStart = 'true';
+          groupStartPending = false;
+        }
+        if (segment.pred) mark.dataset.role = segment.pred.role;
+        if (segment.core) mark.dataset.core = segment.core.role;
+        if (segment.signal) mark.dataset.signal = segment.signal.kind;
+        if (tips.length) mark.title = tips.join(' / ');
+        fragment.append(mark);
+      };
+      let groupStartPending = hasGroupStart;
+      const appendRaw = value => {
+        if (!value) return;
+        if (groupStartPending) {
+          const edge = el.ownerDocument.createElement('span');
+          edge.className = 'era-mark';
+          edge.textContent = value;
+          edge.dataset.sentence = segment.sentence;
+          edge.dataset.groupStart = 'true';
+          fragment.append(edge);
+          groupStartPending = false;
+        } else {
+          fragment.append(el.ownerDocument.createTextNode(value));
+        }
+      };
+      // Keep whitespace and punctuation as plain text so phrasing fills and
+      // spine weight never bleed into the gaps between words or onto commas.
+      let rawStart = 0;
+      for (let k = 0; k < text.length; k++) {
+        const ch = text[k];
+        const adjacentWord = k > 0 && k + 1 < text.length && /[\p{L}\p{N}]/u.test(text[k - 1]) && /[\p{L}\p{N}]/u.test(text[k + 1]);
+        const punctuation = /\p{P}/u.test(ch);
+        const keepInternalPunctuation = punctuation && adjacentWord && (ch === "'" || ch === '’' || ch === '-' || ch === '–');
+        const raw = /\s/u.test(ch) || (punctuation && !keepInternalPunctuation);
+        if (!raw) continue;
+        appendMark(text.slice(rawStart, k));
+        appendRaw(ch);
+        rawStart = k + 1;
       }
-      if (segment.core) {
-        mark.dataset.core = segment.core.role;
-        if (!segment.pred) tips.push(`主干${CORE_ROLES[segment.core.role]}`);
-      }
-      if (segment.signal) {
-        mark.dataset.signal = segment.signal.kind;
-        tips.push(`${SIGNAL_LABELS[segment.signal.kind]} · ${segment.signal.text}`);
-      }
-      if (tips.length) mark.title = tips.join(' / ');
-      fragment.append(mark);
+      appendMark(text.slice(rawStart));
       pos = stop;
     }
     node.replaceWith(fragment);
